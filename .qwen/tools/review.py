@@ -114,7 +114,7 @@ def screenshot(edge: Path, src_html: Path, out_png: Path, page_w: int, scale: in
         raise RuntimeError(f"screenshot failed: {result.stderr.decode(errors='replace')[-500:]}")
 
 
-def inspect_page(edge: Path, src_html: Path, page_w: int, scale: int, inner: bool) -> list[str]:
+def inspect_page(edge: Path, src_html: Path, page_w: int, scale: int, inner: bool) -> tuple[list[str], list[dict]]:
     # 与截图使用相同视口和浏览器配置；单独渲染的动态内容仍需人工核对。
     script = r"""<script>
 addEventListener('load', () => {
@@ -168,6 +168,33 @@ addEventListener('load', () => {
       }
     }
   }
+  // Measure the last rendered text line in each visual column of each flow.
+  const columns = [];
+  if (page) for (const flow of page.querySelectorAll('.flow')) {
+    const fs = getComputedStyle(flow), count = parseInt(fs.columnCount) || 1;
+    if (count < 2 || fs.display === 'grid') continue;
+    const fr = flow.getBoundingClientRect(), gap = parseFloat(fs.columnGap) || 0;
+    const width = (fr.width - gap * (count - 1)) / count;
+    const bottoms = Array(count).fill(null);
+    const walker = document.createTreeWalker(flow, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.textContent.trim()) continue;
+      const range = document.createRange(); range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (!rect.width || !rect.height) continue;
+        const col = Math.floor((rect.left - fr.left + 1) / (width + gap));
+        if (col >= 0 && col < count) bottoms[col] = Math.max(bottoms[col] ?? -Infinity, rect.bottom);
+      }
+    }
+    const used = bottoms.filter(v => v !== null);
+    if (used.length > 1) {
+      const delta = Math.max(...used) - Math.min(...used);
+      columns.push({column_width_px: width, column_bottom_gap_px: delta, bottoms_px: bottoms});
+      if (delta > width + 0.01) errors.push('[栏尾] 末行高差 ' + delta.toFixed(1) + 'px 超过栏宽 ' + width.toFixed(1) + 'px');
+    }
+  }
+  document.body.setAttribute('data-review-columns', JSON.stringify(columns));
   document.body.setAttribute('data-review-errors', JSON.stringify(errors));
 });
 </script>""".replace('INNER', 'true' if inner else 'false')
@@ -187,7 +214,67 @@ addEventListener('load', () => {
     match = re.search(r'data-review-errors="([^"]*)"', dom)
     if not match:
         raise RuntimeError('版面检查未完成')
-    return json.loads(html_lib.unescape(match.group(1)))
+    columns = re.search(r'data-review-columns="([^"]*)"', dom)
+    if not columns:
+        raise RuntimeError('栏尾检查未完成')
+    return json.loads(html_lib.unescape(match.group(1))), json.loads(html_lib.unescape(columns.group(1)))
+
+
+def inspect_mobile(edge: Path, html_path: Path, tmp_path: Path) -> dict:
+    # An iframe supplies an exact 320 CSS-pixel viewport, including media queries.
+    wrapper = tmp_path / 'mobile.html'
+    uri = html_lib.escape(html_path.resolve().as_uri(), quote=True)
+    wrapper.write_text(r'''<!doctype html><iframe id="issue" width="320" height="800" src="URI"></iframe>
+<script>
+const frame = document.getElementById('issue');
+frame.onload = () => {
+  const d = frame.contentDocument, w = frame.contentWindow, result = {};
+  const pages = Array.from(d.querySelectorAll('.page'));
+  const visible = e => { const r=e.getBoundingClientRect(), s=w.getComputedStyle(e); return r.width>0 && r.height>0 && s.display!=='none' && s.visibility==='visible'; };
+  for (const page of pages) {
+    const errors = [], id = page.id;
+    const nav = Array.from(d.querySelectorAll('nav a')).filter(a => a.hash === '#' + id);
+    if (!nav.length || !nav.some(visible)) errors.push('[手机导航] 缺少可见的本版链接');
+    for (const flow of page.querySelectorAll('.flow')) {
+      const s = w.getComputedStyle(flow);
+      if ((parseInt(s.columnCount) || 1) > 1 || (s.display === 'grid' && s.gridTemplateColumns.split(' ').length > 1))
+        errors.push('[手机排版] 未重排为单栏');
+    }
+    for (const article of page.querySelectorAll('article')) {
+      const links = article.querySelectorAll('.article-sources a');
+      if (!links.length) errors.push('[手机来源] 文章缺少来源链接');
+      for (const a of links) {
+        if (!visible(a) || !/^https?:$/.test(a.protocol)) errors.push('[手机来源] 链接不可见或地址无效');
+      }
+    }
+    for (const e of page.querySelectorAll('*')) {
+      const r=e.getBoundingClientRect(), s=w.getComputedStyle(e);
+      if (!visible(e) || e.closest('.table-scroll')) continue;
+      if (r.left < -1 || r.right > 321 || (e.scrollWidth > e.clientWidth + 1 && !['auto','scroll'].includes(s.overflowX))) {
+        errors.push('[手机溢出] ' + e.tagName.toLowerCase() + (e.className && typeof e.className === 'string' ? '.' + e.className.trim().replace(/\s+/g,'.') : ''));
+        break;
+      }
+    }
+    result[id] = errors;
+  }
+  if (w.innerWidth !== 320 || !pages.length) result._error = '320px 手机检查未完成';
+  document.body.setAttribute('data-mobile-review', JSON.stringify(result));
+};
+</script>'''.replace('URI', uri), encoding='utf-8')
+    result = subprocess.run(
+        [str(edge), '--headless=new', '--disable-gpu', '--no-first-run', '--disable-extensions',
+         '--allow-file-access-from-files', f'--user-data-dir={tmp_path / "edge-profile"}',
+         '--virtual-time-budget=20000', '--dump-dom', wrapper.resolve().as_uri()],
+        check=False, capture_output=True, timeout=50)
+    if result.returncode:
+        raise RuntimeError('手机检查失败：' + result.stderr.decode(errors='replace')[-500:])
+    match = re.search(r'data-mobile-review="([^"]*)"', result.stdout.decode('utf-8', errors='replace'))
+    if not match:
+        raise RuntimeError('手机检查未完成')
+    data = json.loads(html_lib.unescape(match.group(1)))
+    if data.get('_error'):
+        raise RuntimeError(data['_error'])
+    return data
 
 
 def crop_sentinel(png_path: Path) -> str | None:
@@ -288,14 +375,20 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
     errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="layout-export-") as tmp:
         tmp_path = Path(tmp)
+        try:
+            mobile = inspect_mobile(edge, html_path, tmp_path)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+            return {"ok": False, "error": str(e)}
         for i, (sid, doc) in enumerate(page_docs, 1):
             src = tmp_path / f"{sid}.html"
             raw = tmp_path / f"{sid}.raw.png"
             src.write_text(doc, encoding="utf-8")
             try:
                 screenshot(edge, src, raw, page_w, scale)
-                errors.extend(f"{sid}: {error}" for error in inspect_page(
-                    edge, src, page_w, scale, sid != first_sid))
+                page_errors, columns = inspect_page(edge, src, page_w, scale, sid != first_sid)
+                if sid not in mobile:
+                    raise RuntimeError(f"{sid}: 手机检查未找到版面")
+                errors.extend(f"{sid}: {error}" for error in page_errors + mobile[sid])
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
                 return {"ok": False, "error": str(e)}
             dest = out_dir / f"{i:02d}_{sid.upper()}.png"
@@ -316,6 +409,9 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
                     "px": [w_px, h_px],
                     "ratio": round(h_px / w_px, 2) if w_px else None,
                     "sha256": hashlib.sha256(proof).hexdigest(),
+                    "columns": columns,
+                    "mobile_width_px": 320,
+                    "mobile_errors": mobile[sid],
                 }
             )
     for m in measure:

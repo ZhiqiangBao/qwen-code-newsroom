@@ -41,6 +41,21 @@ def cmd_hot(args) -> dict:
     root = Path(args.root)
     stamp = _stamp(args.date)
     cfg = _cfg(root)
+    start, end = catalog.window(stamp)
+    dest = _dest(root, stamp)
+    if date.today().isoformat() >= end:
+        rows, _, _ = catalog.collect_sources(cfg, dest / ".source-cache", start, end,
+                                             lines=(), prefer_cache=True, historical=True)
+        if not rows:
+            try:
+                clue = json.loads((dest / "线索.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                clue = {}
+            rows = [{**row, "line": line, "role": "clue"} for line in catalog.LINES
+                    for row in _hot_for_line(dest, clue, line, start, end)]
+        return {"ok": bool(rows), "cmd": "hot", "date": stamp, "n": len(rows),
+                "by_line": {line: [row for row in rows if row.get("line") == line] for line in catalog.LINES},
+                "error": None if rows else "no in-window historical snapshot"}
     rows = catalog.collect_hot(cfg)
     by_line = {k: [] for k in catalog.LINES}
     for it in rows:
@@ -95,19 +110,36 @@ def _hot_slice(items: list | None, line: str, limit: int = 12) -> list[dict]:
     return out
 
 
-def _hot_for_line(dest: Path, clue: dict, line: str) -> list[dict]:
+def _hot_for_line(dest: Path, clue: dict, line: str, start: str, end: str) -> list[dict]:
     board_path = dest / "榜单.json"
     if board_path.is_file():
         try:
             board = json.loads(board_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (OSError, ValueError):
+            board = {}
+        observed = board.get("observed_date") or date.fromtimestamp(board_path.stat().st_mtime).isoformat()
+        if not start <= observed < end:
             board = {}
         by = (board.get("by_line") or {}).get(line) if isinstance(board, dict) else None
         hot = _hot_slice(by, line)
         if hot:
             return hot
+    clue_path = dest / "线索.json"
+    if not clue_path.is_file() or not start <= date.fromtimestamp(clue_path.stat().st_mtime).isoformat() < end:
+        return []
     by = (clue.get("by_line") or {}).get(line) if isinstance(clue, dict) else None
     return _hot_slice(by, line)
+
+
+def _legacy_feeds(dest: Path, start: str, end: str) -> dict:
+    try:
+        data = json.loads((dest / "线索.json").read_text(encoding="utf-8"))
+        feeds = data.get("feeds") or {}
+        return {line: [row for row in feeds.get(line, []) if isinstance(row, dict)
+                       and row.get("date") and catalog.in_window(row["date"], start, end)]
+                for line in catalog.LINES}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
 
 
 def cmd_feed(args) -> dict:
@@ -119,8 +151,11 @@ def cmd_feed(args) -> dict:
     dest = _dest(root, stamp)
     cfg = _cfg(root)
     start, end = catalog.window(stamp)
-    _, feeds, statuses = catalog.collect_sources(cfg, dest / ".source-cache", start, end, (line,), False)
-    rows = feeds[line]
+    _, feeds, statuses = catalog.collect_sources(cfg, dest / ".source-cache", start, end, (line,), False,
+                                                 prefer_cache=True, historical=date.today().isoformat() >= end)
+    rows = feeds[line] or _legacy_feeds(dest, start, end).get(line, [])
+    if rows and not feeds[line]:
+        statuses.append({"id": "legacy:clue", "status": "cached", "n": len(rows)})
     clue = {}
     try:
         clue = json.loads((dest / "线索.json").read_text(encoding="utf-8"))
@@ -128,7 +163,8 @@ def cmd_feed(args) -> dict:
         pass
     if not isinstance(clue, dict):
         clue = {}
-    hot = _hot_for_line(dest, clue, line)
+    start_day, end_day = catalog.window(stamp)
+    hot = _hot_for_line(dest, clue, line, start_day, end_day)
     urls = catalog.fetch_urls({line: rows}, limit_each=12)
     for row in urls:
         row.pop("line", None)
@@ -140,12 +176,13 @@ def cmd_feed(args) -> dict:
            "hot": hot, "hot_n": len(hot), "sources": statuses,
            "clues": [{"title": row.get("title"), "source": row.get("source"), "url": row.get("url"),
                       "date_status": row.get("date_status")} for row in rows if row.get("role") == "clue"][:20],
+           "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
            "catalog": f"desk/素材/{stamp}/目录-{line}.json"}
     _write(dest / f"目录-{line}.json", {**out, "items": rows[:40]})
     return out
 
 
-def cmd_quotes(args) -> dict:
+def cmd_quotes(args, refresh: bool = False) -> dict:
     root = Path(args.root)
     stamp = _stamp(args.date)
     cfg = _cfg(root)
@@ -167,8 +204,30 @@ def cmd_quotes(args) -> dict:
                                           "source": (cfg.get("quotes") or {}).get(name, "")}
         except (OSError, ValueError, AttributeError, TypeError):
             pass
-    data = catalog.quotes(cfg, previous)
-    _write(dest / "行情.json", data)
+    # A legacy snapshot without date metadata is usable only if its file timestamp
+    # proves it was collected inside the issue window.
+    start, end = catalog.window(stamp)
+    saved = {}
+    for path in (dest / "行情.json", dest / "线索.json"):
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            candidate = obj.get("quotes") if path.name == "线索.json" else obj
+            observed = candidate.get("observed_date") or date.fromtimestamp(path.stat().st_mtime).isoformat()
+            if start <= observed < end and candidate.get("rows"):
+                saved = candidate
+                break
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    if saved and not refresh:
+        data = {**saved, "snapshot": "cached"}
+    elif date.today().isoformat() >= end:
+        data = {"ok": False, "rows": [], "error": "no in-window historical snapshot"}
+    elif date.today().isoformat() < start:
+        data = {"ok": False, "rows": [], "error": "outside issue window"}
+    else:
+        data = catalog.quotes(cfg, saved.get("by_source") or {})
+        data["observed_date"] = date.today().isoformat()
+        _write(dest / "行情.json", data)
     data["cmd"] = "quotes"
     data["date"] = stamp
     dest = _dest(root, stamp)
@@ -198,7 +257,33 @@ def cmd_plan(args) -> dict:
     cfg = _cfg(root)
     start, end = catalog.window(stamp)
     dest = _dest(root, stamp)
-    hot_rows, feeds, statuses = catalog.collect_sources(cfg, dest / ".source-cache", start, end)
+    hot_rows, feeds, statuses = catalog.collect_sources(cfg, dest / ".source-cache", start, end,
+                                                         prefer_cache=True, historical=date.today().isoformat() >= end)
+    legacy_hot_observed = None
+    if not hot_rows:
+        for snapshot in (dest / "榜单.json", dest / "线索.json"):
+            try:
+                obj = json.loads(snapshot.read_text(encoding="utf-8"))
+                observed = obj.get("observed_date") or date.fromtimestamp(snapshot.stat().st_mtime).isoformat()
+                if start <= observed < end:
+                    legacy_hot_observed = observed
+                    break
+            except (OSError, ValueError, AttributeError):
+                pass
+        try:
+            old_clue = json.loads((dest / "线索.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old_clue = {}
+        for line in catalog.LINES:
+            hot_rows.extend({**row, "line": line, "role": "clue"}
+                            for row in _hot_for_line(dest, old_clue, line, start, end))
+        if hot_rows:
+            statuses.append({"id": "legacy:hot", "status": "cached", "n": len(hot_rows)})
+    legacy = _legacy_feeds(dest, start, end)
+    for line in catalog.LINES:
+        if not feeds[line] and legacy.get(line):
+            feeds[line] = legacy[line]
+            statuses.append({"id": "legacy:clue", "line": line, "status": "cached", "n": len(feeds[line])})
     by_line = {k: [] for k in catalog.LINES}
     for it in hot_rows:
         line = it.get("line")
@@ -240,6 +325,7 @@ def cmd_plan(args) -> dict:
         {
             "ok": True,
             "date": stamp,
+            "observed_date": legacy_hot_observed,
             "n": len(hot_rows),
             "headline_pool": out["headline_pool"],
             "by_line": {k: v[:20] for k, v in hot_by.items()},
@@ -267,6 +353,7 @@ def cmd_plan(args) -> dict:
             {"title": it.get("title"), "line": it.get("line"), "rank": it.get("rank")}
             for it in (out.get("headline_pool") or [])[:12]
         ],
+        "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
         "clue": f"desk/素材/{stamp}/线索.json",
     }
 
@@ -276,9 +363,23 @@ def cmd_collect(args) -> dict:
     stamp = _stamp(args.date)
     start, end = catalog.window(stamp)
     _, feeds, statuses = catalog.collect_sources(_cfg(root), _dest(root, stamp) / ".source-cache",
-                                                 start, end, include_hot=False)
-    return {"ok": any(feeds.values()) or any(item["status"] in {"ok", "cached", "degraded"} for item in statuses),
-            "date": stamp, "counts": {line: len(rows) for line, rows in feeds.items()}, "sources": statuses}
+                                                 start, end, include_hot=True,
+                                                 historical=date.today().isoformat() >= end)
+    dest = _dest(root, stamp)
+    material_file = dest / "资料.json"
+    try:
+        prior = json.loads(material_file.read_text(encoding="utf-8")).get("materials") or []
+    except (OSError, ValueError, AttributeError):
+        prior = []
+    materials = catalog.collect_materials(feeds, prior, date.today().isoformat(),
+                                          allow_fetch=date.today().isoformat() < end)
+    _write(material_file, {"date": stamp, "materials": materials})
+    quotes = cmd_quotes(args, refresh=True)
+    return {"materials_path": f"desk/素材/{stamp}/资料.json", "materials_total": len(materials),
+            "materials_added": len(materials) - len(prior),
+            "ok": any(feeds.values()) or any(item["status"] in {"ok", "cached", "degraded"} for item in statuses),
+            "date": stamp, "counts": {line: len(rows) for line, rows in feeds.items()}, "sources": statuses,
+            "quotes_status": {name: quotes.get(name) for name in ("tencent", "baidu")}}
 
 
 def cmd_check(args) -> dict:

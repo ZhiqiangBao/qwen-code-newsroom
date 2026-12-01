@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from html.parser import HTMLParser
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
 
 from net import decode, get, last_request
@@ -179,7 +180,7 @@ def rss_items(url: str, source: str, default_line: str, cfg: dict, limit: int = 
         tag = el.tag.split("}")[-1].lower()
         if tag not in {"item", "entry"}:
             continue
-        title, link, when = "", "", None
+        title, link, when, excerpt = "", "", None, ""
         for c in el:
             ct = c.tag.split("}")[-1].lower()
             if ct == "title":
@@ -190,10 +191,13 @@ def rss_items(url: str, source: str, default_line: str, cfg: dict, limit: int = 
                     link = href.strip()
             elif ct in {"pubdate", "published", "updated", "date"}:
                 when = parse_day(_xml_text(c) or c.attrib.get("datetime"))
+            elif ct in {"description", "summary", "content", "encoded"}:
+                excerpt = max(excerpt, " ".join(c.itertext()), key=len)
         if not title:
             continue
         item = {
             "source": source,
+            "excerpt": excerpt,
             "rank": len(out) + 1,
             "title": title,
             "url": link,
@@ -598,7 +602,8 @@ def _source_tasks(cfg: dict, lines: tuple[str, ...], include_hot: bool) -> list[
 
 
 def collect_sources(cfg: dict, cache_dir: Path, start: str, end: str,
-                    lines: tuple[str, ...] = LINES, include_hot: bool = True) -> tuple[list, dict, list]:
+                    lines: tuple[str, ...] = LINES, include_hot: bool = True,
+                    prefer_cache: bool = False, historical: bool = False) -> tuple[list, dict, list]:
     """Bounded source collection; successful nonempty responses are reusable for a short TTL."""
     ttl = max(0, min(int(cfg.get("cache_ttl_seconds", 900)), 86400))
     workers = max(1, min(int(cfg.get("max_workers", 6)), 12))
@@ -618,8 +623,15 @@ def collect_sources(cfg: dict, cache_dir: Path, start: str, end: str,
             old = {}
         prior = [item for item in old.get("items") or []
                  if isinstance(item, dict) and in_window(item.get("date"), start, end)]
-        if old.get("items") and 0 <= now - old.get("time", 0) < ttl:
-            return task, old["items"], {"id": key, "status": "cached", "n": len(old["items"])}
+        # Undated hot lists belong to their collection date, never to a later edition.
+        observed = datetime.fromtimestamp(old.get("time", 0)).date().isoformat()
+        valid_hot = category != "hot" or start <= observed < end
+        cached = (old.get("items") or []) if valid_hot else []
+        if cached and (prefer_cache or 0 <= now - old.get("time", 0) < ttl):
+            return task, cached, {"id": key, "status": "cached", "n": len(cached)}
+        if historical:
+            return task, [], {"id": key, "status": "unavailable", "n": 0,
+                              "error": "no in-window historical snapshot"}
         try:
             if key.startswith("feed:sec-") and not str(os.environ.get("SEC_USER_AGENT") or cfg.get("sec_user_agent") or "").strip():
                 return task, [], {"id": key, "status": "not_configured", "n": 0,
@@ -675,6 +687,68 @@ def collect_sources(cfg: dict, cache_dir: Path, start: str, end: str,
             else:
                 feeds[line].append(item)
     return dedupe(hot), {line: dedupe(rows) for line, rows in feeds.items()}, diagnostics
+
+
+class _ArticleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = 0
+        self.parts = []
+        self.current = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "p":
+            self.depth += 1
+            self.current = []
+
+    def handle_data(self, data):
+        if self.depth:
+            self.current.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "p" and self.depth:
+            text = " ".join(" ".join(self.current).split())
+            if len(text) >= 40:
+                self.parts.append(text)
+            self.depth -= 1
+
+
+def _material_text(raw: str) -> str:
+    parser = _ArticleText()
+    parser.feed(raw)
+    text = "\n".join(parser.parts) if "<" in raw else " ".join(raw.split())
+    bad = ("access denied", "enable javascript", "verify you are human", "captcha", "页面不存在", "访问受限", "请开启javascript", "404 not found")
+    if len(text) < 120 or any(term in text.lower() for term in bad):
+        return ""
+    return text[:4000]
+
+
+def collect_materials(feeds: dict, previous: list, observed_date: str, allow_fetch: bool = True,
+                      per_line: int = 5) -> list:
+    """Accumulate dated source excerpts; request at most per_line article pages per line."""
+    out = list(previous)
+    seen = {canonical_url(row.get("url") or "") for row in out if isinstance(row, dict)}
+    for line in LINES:
+        requested = 0
+        for row in feeds.get(line, []):
+            url = canonical_url(row.get("url") or "")
+            if not url or url in seen or not row.get("date") or row.get("role") != "article":
+                continue
+            text = _material_text(row.get("excerpt") or "")
+            origin = "rss"
+            if not text and allow_fetch and requested < per_line:
+                requested += 1
+                code, raw, ctype = get(url, timeout=8)
+                if code == 200 and raw and ("html" in ctype.lower() or "text" in ctype.lower()):
+                    text = _material_text(decode(raw, ctype))
+                origin = "page"
+            if not text:
+                continue
+            out.append({"line": line, "title": row.get("title"), "source": row.get("source"),
+                        "url": url, "published_date": row.get("date"), "fetched_date": observed_date,
+                        "excerpt": text, "excerpt_origin": origin})
+            seen.add(url)
+    return out
 
 
 def collect_hot(cfg: dict) -> list[dict]:

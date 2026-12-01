@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -163,11 +164,20 @@ def mcp_check(journal: Journal, attempt: int) -> None:
         raise FailedRun("编辑台缺少候选编审工具：" + "、".join(sorted(missing)))
 
 
-def collect(journal: Journal, stamp: str, attempt: int) -> dict:
+def collect(journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
     journal.record("collect", attempt=attempt)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FailedRun("本次运行时间已用尽")
     code, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "collect", "--date", stamp],
-                           journal, f"collect-{attempt}", 100)
+                           journal, f"collect-{attempt}", remaining)
     result = last_record(out)
+    path = result.get("materials_path")
+    total, added = result.get("materials_total"), result.get("materials_added")
+    valid_archive = (path == f"desk/素材/{stamp}/资料.json" and type(total) is int and type(added) is int
+                     and 0 <= added <= total)
+    if valid_archive:
+        journal.record("collect", materials_path=path, materials_total=total, materials_added=added)
     if result.get("date") != stamp or result.get("ok") is not True or code:
         temporary = any(source.get("status") == "network_error" or source.get("http") in {408, 429, 500, 502, 503, 504}
                         for source in result.get("sources", []))
@@ -177,8 +187,16 @@ def collect(journal: Journal, stamp: str, attempt: int) -> dict:
         state = source["status"]
         statuses[state] = statuses.get(state, 0) + 1
     counts = result.get("counts", {})
-    return {"outcome": "sources_available" if any(counts.values()) else "no_items",
-            "counts": counts, "source_statuses": statuses}
+    if not valid_archive:
+        raise FailedRun("资料归档汇总缺失或无效，不能确认采集结果")
+    summary = {"materials_path": path, "materials_total": total, "materials_added": added,
+               "counts": counts, "counts_scope": "current_edition_clues_not_new", "source_statuses": statuses}
+    journal.record("collect", **summary)
+    if added:
+        return {"outcome": "sources_available", **summary}
+    if not total and any(counts.values()):
+        return {"outcome": "degraded", "message": "有文章线索但没有采到可用资料正文", **summary}
+    return {"outcome": "no_items", "message": "本次没有新增资料", **summary}
 
 
 def preflight(args, journal: Journal, attempt: int) -> None:
@@ -219,8 +237,10 @@ def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: fl
             raise FailedRun("本次运行时间已用尽")
         journal.record(stage)
         name = f"{stage}-{attempt}"
-        if (journal.path / f"{name}.stdout.log").exists():
-            name += "-after-edit"
+        suffix = 1
+        while (journal.path / f"{name}.stdout.log").exists():
+            name = f"{stage}-{attempt}-after-edit-{suffix}"
+            suffix += 1
         code, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", stage, "--date", stamp],
                                journal, name, remaining)
         result = last_record(out)
@@ -245,12 +265,26 @@ def record_desk_progress(journal: Journal, stamp: str) -> None:
         journal.record("candidate", saved=saved)
 
 
+def editorial_inputs(stamp: str) -> dict[str, str]:
+    """Snapshot usable intermediate inputs, excluding generated proofs and caches."""
+    desk = ROOT / "desk"
+    paths = [desk / "证据" / f"{stamp}.json", desk / "版式" / f"{stamp}.json",
+             desk / "版式" / f"{stamp}.css"]
+    for folder, pattern in ((desk / "稿件" / stamp, "**/*"),
+                            (desk / "素材" / stamp, "**/*.md"),
+                            (ROOT / "img" / stamp, "**/*")):
+        paths.extend(folder.glob(pattern))
+    return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in paths if path.is_file()}
+
+
 def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
     existing = publish.reviewed_status(ROOT, stamp)
     if existing.get("ok"):
         return {"outcome": "reused", "fingerprint": existing["fingerprint"], "index": existing["index"]}
     blocker = ""
-    if (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
+    layout = ROOT / "desk" / "版式" / f"{stamp}.json"
+    if layout.is_file():
         blocker = finish_saved_layout(journal, stamp, attempt, deadline)
         if not blocker:
             result = publish.reviewed_status(ROOT, stamp)
@@ -259,30 +293,56 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
             blocker = result["error"]
         journal.record("editor_needed", editorial_blocker=blocker)
     preflight(args, journal, attempt)
-    budget = int(deadline - time.monotonic())
-    if budget < 60:
-        raise FailedRun("本次运行时间已用尽")
-    journal.record("candidate")
-    record_desk_progress(journal, stamp)
     brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
     prompt = f"刊头日期：{stamp}\n\n{brief}"
     if blocker:
         prompt += f"\n本期已有版式。编辑台发现以下待修项，请从对应稿件或版位继续：{blocker}"
-    code, out, err = command([args.node, args.qwen_cli, "-p", prompt, "--approval-mode", "auto-edit",
-                              "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "json"],
-                             journal, f"qwen-{attempt}", budget + 20,
-                             progress=lambda: record_desk_progress(journal, stamp))
-    record_desk_progress(journal, stamp)
-    journal.record("candidate_review", process_exit=code)
-    result = publish.reviewed_status(ROOT, stamp)
-    if not result.get("ok") and (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
-        blocker = finish_saved_layout(journal, stamp, attempt, deadline)
-        result = {"error": blocker} if blocker else publish.reviewed_status(ROOT, stamp)
-    if not result.get("ok"):
-        reason = result.get("error") or "Qwen 异常退出"
+    before = editorial_inputs(stamp)
+    for turn in (1, 2):
+        remaining = int(deadline - time.monotonic())
+        if remaining < 60:
+            raise FailedRun("本次运行时间已用尽")
+        # Leave time for one feedback turn and machine verification under the same deadline.
+        budget = max(60, remaining * 3 // 4) if turn == 1 and remaining >= 120 else remaining
+        journal.record("candidate" if turn == 1 else "candidate_feedback", feedback_turn=turn)
+        record_desk_progress(journal, stamp)
+        name = f"qwen-{attempt}" + ("-feedback" if turn == 2 else "")
+        code, out, err = command([args.node, args.qwen_cli, "-p", prompt, "--approval-mode", "auto-edit",
+                                  "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "json"],
+                                 journal, name, remaining,
+                                 progress=lambda: record_desk_progress(journal, stamp))
+        record_desk_progress(journal, stamp)
+        journal.record("candidate_review", process_exit=code, feedback_turn=turn)
+        result = publish.reviewed_status(ROOT, stamp)
+        if not result.get("ok") and layout.is_file():
+            blocker = finish_saved_layout(journal, stamp, attempt, deadline)
+            result = {"error": blocker} if blocker else publish.reviewed_status(ROOT, stamp)
+        if result.get("ok"):
+            return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+        reason = result.get("error") or "未生成可核验的候选"
+        # A CLI-reported error is not an editorial request, even if its process exited zero.
+        cli_error = last_record(out).get("error") or last_record(err).get("error")
+        after = editorial_inputs(stamp)
+        if (turn == 1 and not journal.data.get("feedback_used") and not code and not cli_error
+                and any(not name.startswith("img/") for name in after) and after != before
+                and deadline - time.monotonic() >= 60):
+            missing = []
+            if not (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
+                missing.append("证据")
+            if not any((ROOT / "desk" / "稿件" / stamp).glob("*.md")):
+                missing.append("稿件")
+            if not layout.is_file():
+                missing.append("版式")
+            details = f"机器验收未通过：{reason}"
+            if missing:
+                details += "；缺少输入：" + "、".join(missing)
+            journal.record("editor_needed", editorial_blocker=details, feedback_turn=2, feedback_used=True)
+            prompt = (f"刊头日期：{stamp}\n\n{brief}\n\n已有中间成果，请继续完成本期。"
+                      f"{details}。请针对这些问题补齐或修正，然后重新准备和检查候选。")
+            continue
         failure = f"候选校验未通过：{reason}" if not code else f"Qwen 退出且无可用候选：{reason}"
         raise FailedRun(failure, retryable=bool(code and transient_qwen_exit(out, err)), process_exit=code)
-    return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+    raise FailedRun("候选校验未通过")
 
 
 def main() -> int:
@@ -307,7 +367,7 @@ def main() -> int:
                 journal.record("startup", attempt=attempt, process_exit=None)
                 try:
                     if args.mode == "collect":
-                        outcome = collect(journal, stamp, attempt)
+                        outcome = collect(journal, stamp, attempt, deadline)
                     elif args.mode == "check":
                         preflight(args, journal, attempt)
                         outcome = {"outcome": "dependencies_ready"}

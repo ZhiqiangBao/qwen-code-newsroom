@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -84,7 +85,7 @@ def edition_lock(stamp: str):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def _editor_events(pipe, log) -> None:
+def _editor_events(pipe, log, disconnected: threading.Event) -> None:
     # Tool results can contain entire screenshots. Keep diagnostics without a
     # second copy of those images, article text, or source documents on disk.
     limit = 65536
@@ -99,6 +100,14 @@ def _editor_events(pipe, log) -> None:
             continue
         if not isinstance(event, dict):
             continue
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            servers = event.get("mcp_servers", [])
+            desk = next((s for s in servers if isinstance(s, dict) and s.get("name") == "desk"), {})
+            status = desk.get("status", "missing")
+            log.write(json.dumps({"type": "init", "desk": status}).encode("ascii") + b"\n")
+            log.flush()
+            if status != "connected":
+                disconnected.set()
         if event.get("type") == "result" or isinstance(event.get("error"), dict):
             summary = {key: event[key] for key in ("type", "subtype", "is_error", "num_turns") if key in event}
             error = event.get("error")
@@ -117,20 +126,27 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
                                  stdout=subprocess.PIPE if editor_stream else out, stderr=err,
                                  creationflags=subprocess.CREATE_NO_WINDOW)
         reader = None
+        disconnected = threading.Event()
         if editor_stream:
-            reader = threading.Thread(target=_editor_events, args=(child.stdout, out), daemon=True)
+            reader = threading.Thread(target=_editor_events, args=(child.stdout, out, disconnected), daemon=True)
             reader.start()
         try:
             deadline = time.monotonic() + timeout
+            next_progress = time.monotonic() + 60
             while True:
+                if disconnected.is_set():
+                    raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
                 remaining = max(0, deadline - time.monotonic())
                 try:
-                    child.wait(timeout=min(60, remaining) if progress else remaining)
+                    interval = 2 if editor_stream else 60
+                    child.wait(timeout=min(interval, remaining) if progress or editor_stream else remaining)
                     break
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline:
                         raise
-                    progress()
+                    if progress and time.monotonic() >= next_progress:
+                        progress()
+                        next_progress = time.monotonic() + 60
         except BaseException:
             if child.poll() is None:
                 subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
@@ -144,6 +160,8 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
             if reader:
                 reader.join()
                 child.stdout.close()
+        if disconnected.is_set():
+            raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
     return child.returncode, stdout, stderr
 
 
@@ -257,6 +275,15 @@ def preflight(args, journal: Journal, attempt: int, *, needs_writer: bool = True
     mcp_check(journal, attempt)
     if not needs_writer:
         return
+    # The Python server may pass its handshake while the actual CLI still
+    # reports this project's server as pending approval.
+    listing = subprocess.run([args.node, args.qwen_cli, "mcp", "list"], cwd=ROOT, capture_output=True,
+                             timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
+                             env={**os.environ, "NO_COLOR": "1"})
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", listing.stdout.decode("utf-8", errors="replace"))
+    if listing.returncode or not re.search(r"(?m)^[^:\r\n]{0,8}\bdesk:[^\r\n]* - Connected\s*$", plain):
+        raise FailedRun("Qwen 尚未连接此项目的 desk；部署时核对服务配置和项目专属授权")
+    journal.record("mcp", qwen_desk="connected")
     journal.record("writer")
     probe = "import api,json; print(json.dumps(api.preflight(), ensure_ascii=False))"
     code, out, _ = command([sys.executable, "-B", "-c", "import sys; sys.path.insert(0,'.qwen/tools'); " + probe],

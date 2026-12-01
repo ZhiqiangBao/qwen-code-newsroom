@@ -34,6 +34,8 @@ Windows 也可从仓库根运行：
 
 在长期保留的干净检出中操作。注册前准备 Python、Node、Qwen CLI 入口和已有写稿配置四个绝对路径。`WriterConfig` 可以指向原目录已有的本机配置。启动脚本通过文件路径读取它。
 
+Qwen 将本地编辑台授权绑定到运行目录及 `desk` 的具体配置。更新该服务配置后，从实际运行目录重新执行下面的批准与 `-Check` 两步。预检回读 Qwen 的连接状态；运行记录出现 `qwen_desk=connected` 后，采编工位即可使用编辑台。已有定时任务沿用原触发时间。
+
 ```powershell
 & $node $qwenCli mcp approve desk
 .\weekly_issue.ps1 -Check -PythonPath $python -NodePath $node -QwenCli $qwenCli -WriterConfig $writerConfig

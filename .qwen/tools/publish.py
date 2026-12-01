@@ -310,12 +310,61 @@ def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False) -
     return fingerprint, files, pages, figures
 
 
+def receipt_context(root: Path, stamp: str) -> tuple[str, set[str], list[str], set[str]]:
+    """Bind work-station receipts to the checked candidate and its actual IDs."""
+    root = Path(root).resolve()
+    stamp = _day(stamp)
+    fingerprint, files, pages, figures = _reviewed_candidate(root, stamp, check_inputs=True)
+    quality = issue_quality.check_issue(files['index.html'].decode('utf-8'), edition.load_evidence(root, stamp))
+    stories = {story['id'].strip() for page in quality['pages'] for story in page['stories']}
+    return fingerprint, stories, pages, figures
+
+
+def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, expected: set[str],
+                     *, require_pass: bool = False) -> None:
+    if not isinstance(record, dict) or record.get('date') != stamp:
+        raise ValueError(f'{kind}回执日期不符')
+    if record.get('fingerprint') != fingerprint:
+        raise ValueError(f'{kind}回执指纹与当前候选不符')
+    items = record.get('items')
+    if not isinstance(items, dict):
+        raise ValueError(f'{kind}回执缺少逐项结果')
+    missing, extra = expected - items.keys(), items.keys() - expected
+    if missing or extra:
+        raise ValueError(f'{kind}回执 ID 不符：缺少 {sorted(missing)}；多出 {sorted(extra)}')
+    for item_id, item in items.items():
+        if not isinstance(item, dict) or item.get('status') not in {'通过', '硬伤', '待核'}:
+            raise ValueError(f'{kind} {item_id} 状态无效')
+        if not isinstance(item.get('basis'), str) or len(item['basis'].strip()) < 8:
+            raise ValueError(f'{kind} {item_id} 缺少具体原件或校样依据')
+        if require_pass and item['status'] != '通过':
+            raise ValueError(f"{kind} {item_id} {item['status']}：{item['basis']}")
+
+
+def _require_station_receipts(root: Path, stamp: str, fingerprint: str, stories: set[str],
+                              pages: list[str], figures: set[str]) -> None:
+    folder = root / 'desk' / '版面' / stamp
+    # A previously signed final review is an existing, stricter compatibility path.
+    try:
+        _require_final_review(folder / '终审.json', fingerprint, pages, figures)
+        return
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    for kind, expected in (('核稿', stories), ('核图', figures)):
+        path = folder / f'{kind}.json'
+        if not path.is_file():
+            raise ValueError(f'缺少{kind}回执：{path.relative_to(root).as_posix()}')
+        record = json.loads(path.read_text(encoding='utf-8-sig'))
+        validate_receipt(record, stamp, fingerprint, kind, expected, require_pass=True)
+
+
 def reviewed_status(root: Path, stamp: str) -> dict:
     """Inspect the current reviewed candidate without modifying the project."""
     root = Path(root).resolve()
     try:
         stamp = _day(stamp)
-        fingerprint, _, _, _ = _reviewed_candidate(root, stamp, check_inputs=True)
+        fingerprint, stories, pages, figures = receipt_context(root, stamp)
+        _require_station_receipts(root, stamp, fingerprint, stories, pages, figures)
         return {'ok': True, 'date': stamp, 'fingerprint': fingerprint,
                 'index': f'desk/版面/{stamp}/候选/index.html'}
     except (OSError, ValueError, UnicodeError, json.JSONDecodeError, TypeError) as exc:

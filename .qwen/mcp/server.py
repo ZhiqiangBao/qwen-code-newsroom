@@ -93,7 +93,7 @@ def _body_tmp(body: str, prefix: str = "desk-body-"):
 
 
 @mcp.tool(
-    description="Issue start: hot lists + four-line RSS + lab hits + quotes. Writes 线索.json. Returns ok, date, labs.missing, fetch_urls counts. No article bodies.",
+    description="Issue start: hot lists, four-line sources, lab hits and quotes. Writes 线索.json. Returns materials_counts by line and materials_path for saved source excerpts, plus fetch counts.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -102,7 +102,7 @@ def plan(date: str = "") -> str:
 
 
 @mcp.tool(
-    description="After plan: this line's article URLs plus this issue's hot titles (Weibo/Baidu words, no search-page URLs). Returns fetch_urls, hot, labs_missing. line=人工智能|科技|娱乐|动漫.",
+    description="After plan: returns this line's saved materials with source URLs and excerpts (up to 6, 600 characters each), materials_total, fetch_urls, hot and labs_missing. line=人工智能|科技|娱乐|动漫.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -173,7 +173,7 @@ def ingest(
 
 
 @mcp.tool(
-    description="Save 版式 JSON, 校对 md, or 版面 report. 版式: auto-fills id/line/kind, hangs 快讯 to shorts, returns page_chars. Rejects bodies. kind=版式|校对|版面.",
+    description="Save 版式 JSON, 校对 md, 版面 report, or 核稿/核图 JSON receipt. Receipt requires date, current candidate fingerprint and items covering all actual story/figure IDs, each with status (通过/硬伤/待核) and concrete basis. Run complete review first. kind=版式|校对|版面|核稿|核图.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

@@ -142,6 +142,21 @@ def _legacy_feeds(dest: Path, start: str, end: str) -> dict:
         return {}
 
 
+def _read_archive(dest: Path, stamp: str) -> list:
+    path = dest / "资料.json"
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("date") != stamp or not isinstance(data.get("materials"), list):
+            raise ValueError("invalid archive structure or date")
+        if any(not isinstance(row, dict) for row in data["materials"]):
+            raise ValueError("invalid archive item")
+        return data["materials"]
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError(f"资料归档无法读取，已保留原文件 {path}: {exc}") from exc
+
+
 def cmd_feed(args) -> dict:
     root = Path(args.root)
     stamp = _stamp(args.date)
@@ -169,7 +184,10 @@ def cmd_feed(args) -> dict:
     for row in urls:
         row.pop("line", None)
     labs = catalog.lab_status(rows, cfg, start, end)
-    out = {"ok": any(x["status"] in {"ok", "cached", "degraded"} for x in statuses), "cmd": "feed",
+    archived = [row for row in _read_archive(dest, stamp) if row.get("line") == line and row.get("url") and row.get("excerpt")]
+    excerpts = [{**{k: row.get(k) for k in ("title", "source", "url", "published_date", "fetched_date", "excerpt_origin")},
+                 "excerpt": str(row["excerpt"])[:600]} for row in archived[:6]]
+    out = {"ok": bool(archived) or any(x["status"] in {"ok", "cached", "degraded"} for x in statuses), "cmd": "feed",
            "via": "sources", "date": stamp, "line": line,
            "window": {"start": start, "end": end, "end_exclusive": True},
            "n": len(rows), "fetch_urls": urls, "labs": labs, "labs_missing": labs["missing"],
@@ -177,6 +195,7 @@ def cmd_feed(args) -> dict:
            "clues": [{"title": row.get("title"), "source": row.get("source"), "url": row.get("url"),
                       "date_status": row.get("date_status")} for row in rows if row.get("role") == "clue"][:20],
            "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
+           "materials_total": len(archived), "materials": excerpts,
            "catalog": f"desk/素材/{stamp}/目录-{line}.json"}
     _write(dest / f"目录-{line}.json", {**out, "items": rows[:40]})
     return out
@@ -187,23 +206,6 @@ def cmd_quotes(args, refresh: bool = False) -> dict:
     stamp = _stamp(args.date)
     cfg = _cfg(root)
     dest = _dest(root, stamp)
-    previous = {}
-    try:
-        previous = json.loads((dest / "行情.json").read_text(encoding="utf-8")).get("by_source") or {}
-    except (OSError, ValueError, AttributeError):
-        pass
-    if not previous:
-        try:
-            old_quotes = json.loads((dest / "线索.json").read_text(encoding="utf-8")).get("quotes") or {}
-            previous = old_quotes.get("by_source") or {}
-            if not previous:
-                for name in ("tencent", "baidu"):
-                    rows = [row for row in old_quotes.get("rows") or [] if row.get("via") == name]
-                    if rows:
-                        previous[name] = {"ok": True, "rows": rows,
-                                          "source": (cfg.get("quotes") or {}).get(name, "")}
-        except (OSError, ValueError, AttributeError, TypeError):
-            pass
     # A legacy snapshot without date metadata is usable only if its file timestamp
     # proves it was collected inside the issue window.
     start, end = catalog.window(stamp)
@@ -298,9 +300,12 @@ def cmd_plan(args) -> dict:
                 by_line[line].append(it)
         by_line[line] = catalog.dedupe(by_line[line])
     quotes = cmd_quotes(args)
+    archive = _read_archive(dest, stamp)
+    material_counts = {line: sum(1 for row in archive if row.get("line") == line and row.get("url") and row.get("excerpt"))
+                       for line in catalog.LINES}
     labs = catalog.lab_status(hot_rows + feed_rows, cfg, start, end)
     out = {
-        "ok": any(x["status"] in {"ok", "cached", "degraded"} for x in statuses) or bool(quotes.get("ok")),
+        "ok": any(material_counts.values()) or any(x["status"] in {"ok", "cached", "degraded"} for x in statuses) or bool(quotes.get("ok")),
         "cmd": "plan",
         "date": stamp,
         "window": {"start": start, "end": end, "end_exclusive": True},
@@ -354,6 +359,7 @@ def cmd_plan(args) -> dict:
             for it in (out.get("headline_pool") or [])[:12]
         ],
         "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
+        "materials_counts": material_counts,
         "clue": f"desk/素材/{stamp}/线索.json",
     }
 
@@ -362,18 +368,17 @@ def cmd_collect(args) -> dict:
     root = Path(args.root)
     stamp = _stamp(args.date)
     start, end = catalog.window(stamp)
-    _, feeds, statuses = catalog.collect_sources(_cfg(root), _dest(root, stamp) / ".source-cache",
-                                                 start, end, include_hot=True,
-                                                 historical=date.today().isoformat() >= end)
     dest = _dest(root, stamp)
     material_file = dest / "资料.json"
-    try:
-        prior = json.loads(material_file.read_text(encoding="utf-8")).get("materials") or []
-    except (OSError, ValueError, AttributeError):
-        prior = []
+    prior = _read_archive(dest, stamp)
+    _, feeds, statuses = catalog.collect_sources(_cfg(root), dest / ".source-cache",
+                                                 start, end, include_hot=True,
+                                                 historical=date.today().isoformat() >= end)
     materials = catalog.collect_materials(feeds, prior, date.today().isoformat(),
                                           allow_fetch=date.today().isoformat() < end)
-    _write(material_file, {"date": stamp, "materials": materials})
+    import publish as site
+    site._atomic_write(material_file, json.dumps({"date": stamp, "materials": materials},
+                                                  ensure_ascii=False, indent=2).encode("utf-8"))
     quotes = cmd_quotes(args, refresh=True)
     return {"materials_path": f"desk/素材/{stamp}/资料.json", "materials_total": len(materials),
             "materials_added": len(materials) - len(prior),
@@ -569,6 +574,19 @@ def cmd_put(args) -> dict:
         return {"ok": False, "error": "need body"}
     if kind == "版式":
         return _save_layout(root, stamp, raw)
+    if kind in {"核稿", "核图"}:
+        import publish
+
+        try:
+            record = json.loads(raw)
+            fingerprint, stories, _, figures = publish.receipt_context(root, stamp)
+            publish.validate_receipt(record, stamp, fingerprint, kind, stories if kind == "核稿" else figures)
+            dest = root / "desk" / "版面" / stamp / f"{kind}.json"
+            publish._atomic_write(dest, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            return {"ok": True, "cmd": "put", "kind": kind, "path": dest.relative_to(root).as_posix(),
+                    "fingerprint": fingerprint, "n": len(record["items"])}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return {"ok": False, "error": str(exc)}
     if kind == "校对":
         dest = root / "desk" / "校对" / f"{stamp}.md"
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -584,7 +602,7 @@ def cmd_put(args) -> dict:
         dest.write_text(text.rstrip() + "\n", encoding="utf-8")
         rel = str(dest.relative_to(root)).replace("\\", "/")
         return {"ok": True, "cmd": "put", "kind": "版面", "path": rel}
-    return {"ok": False, "error": "kind 必须是 版式／校对／版面"}
+    return {"ok": False, "error": "kind 必须是 版式／校对／版面／核稿／核图"}
 
 
 def cmd_copy(args) -> dict:
@@ -733,7 +751,7 @@ def cmd_materials(args) -> dict:
     root = Path(args.root)
     folder = root / "desk" / "素材" / stamp
     files = []
-    skip = {"线索.json", "榜单.json"}
+    skip = {"线索.json", "榜单.json", "资料.json", "行情.json"}
     if folder.is_dir():
         for path in sorted(folder.rglob("*")):
             if not path.is_file():

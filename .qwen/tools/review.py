@@ -277,6 +277,53 @@ frame.onload = () => {
     return data
 
 
+
+def mobile_proofs(edge: Path, html_path: Path, tmp_path: Path, out_dir: Path, sid: str, number: int) -> tuple[int, list[dict]]:
+    """Capture the actual issue in a 320 CSS-pixel iframe, in readable segments."""
+    from PIL import Image
+    wrapper = tmp_path / 'mobile-proof.html'
+    uri = html_lib.escape(html_path.resolve().as_uri(), quote=True)
+    # Retain the real page, navigation and CSS; hide other editions only to bound capture.
+    template = """<!doctype html><style>html,body{margin:0;padding:0}iframe{border:0;display:block}</style>
+<iframe id="issue" width="320" height="1000" src="URI"></iframe><script>
+const f=document.getElementById('issue'); f.onload=()=>{
+ const d=f.contentDocument, w=f.contentWindow, target=d.getElementById(PAGE);
+ if(!target){document.body.dataset.error='missing page';return;}
+ for(const p of d.querySelectorAll('.page')) if(p!==target) p.style.display='none';
+ document.body.dataset.height=Math.ceil(Math.max(d.documentElement.scrollHeight,d.body.scrollHeight));
+ w.scrollTo(0, OFFSET);
+};</script>"""
+    def write(offset: int) -> None:
+        wrapper.write_text(template.replace('URI', uri).replace('PAGE', json.dumps(sid)).replace('OFFSET', str(offset)), encoding='utf-8')
+    base = [str(edge), '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
+            '--disable-extensions', '--allow-file-access-from-files',
+            f'--user-data-dir={tmp_path / "edge-profile"}', '--force-device-scale-factor=1',
+            '--virtual-time-budget=20000', '--window-size=500,1100']
+    write(0)
+    result = subprocess.run(base + ['--dump-dom', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
+    match = re.search(r'data-height="(\d+)"', result.stdout.decode('utf-8', errors='replace'))
+    if result.returncode or not match:
+        raise RuntimeError(f'{sid}: 手机校样高度检查失败')
+    height = int(match.group(1))
+    proofs = []
+    for part, offset in enumerate(range(0, height, 1000), 1):
+        scroll_to = min(offset, max(0, height - 1000))
+        write(scroll_to)
+        raw = tmp_path / 'mobile-raw.png'
+        result = subprocess.run(base + [f'--screenshot={raw}', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
+        if result.returncode or not raw.is_file():
+            raise RuntimeError(f'{sid}: 手机校样导出失败')
+        dest = out_dir / f'{number:02d}_{sid.upper()}_mobile_{part:03d}.png'
+        with Image.open(raw) as image:
+            if image.width < 320 or image.height < 1000:
+                raise RuntimeError(f'{sid}: 手机校样尺寸不足')
+            top = offset - scroll_to
+            image.crop((0, top, 320, top + min(1000, height - offset))).save(dest, optimize=True)
+        proofs.append({'path': dest.name, 'sha256': hashlib.sha256(dest.read_bytes()).hexdigest(),
+                       'offset_px': offset, 'width_px': 320})
+    return height, proofs
+
+
 def crop_sentinel(png_path: Path) -> str | None:
     from PIL import Image
 
@@ -402,6 +449,10 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
             exported.append(dest.name)
             with Image.open(dest) as png:
                 w_px, h_px = png.size
+            try:
+                mobile_height, mobile_images = mobile_proofs(edge, html_path, tmp_path, out_dir, sid, i) if not want else (0, [])
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+                return {"ok": False, "error": str(e)}
             measure.append(
                 {
                     "id": sid.lower(),
@@ -412,6 +463,8 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
                     "columns": columns,
                     "mobile_width_px": 320,
                     "mobile_errors": mobile[sid],
+                    "mobile_proofs": mobile_images,
+                    "mobile_height_px": mobile_height,
                 }
             )
     for m in measure:

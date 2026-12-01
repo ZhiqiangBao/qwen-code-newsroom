@@ -7,6 +7,7 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 import tempfile
 from datetime import date
 from pathlib import Path
@@ -229,6 +230,12 @@ def _require_final_review(path: Path | None, fingerprint: str, page_ids: list[st
     record = json.loads(path.read_text(encoding='utf-8-sig'))
     if not isinstance(record, dict) or record.get('fingerprint') != fingerprint:
         raise ValueError('主编终审记录与当前候选指纹不一致')
+    _validate_final_record(record, fingerprint, page_ids, figure_ids)
+
+
+def _validate_final_record(record: dict, fingerprint: str, page_ids: list[str], figure_ids: set[str]) -> None:
+    if not isinstance(record, dict) or record.get('fingerprint') != fingerprint:
+        raise ValueError('终审记录与当前候选指纹不一致')
     reviewer = record.get('reviewer')
     if not isinstance(reviewer, str) or not reviewer.strip():
         raise ValueError('主编终审记录缺少验收人')
@@ -356,6 +363,83 @@ def _require_station_receipts(root: Path, stamp: str, fingerprint: str, stories:
             raise ValueError(f'缺少{kind}回执：{path.relative_to(root).as_posix()}')
         record = json.loads(path.read_text(encoding='utf-8-sig'))
         validate_receipt(record, stamp, fingerprint, kind, expected, require_pass=True)
+
+
+def validate_automatic_final(root: Path, stamp: str, record: object) -> str:
+    fingerprint, stories, pages, figures = receipt_context(root, stamp)
+    folder = root / 'desk' / '版面' / stamp
+    for kind, expected in (('核稿', stories), ('核图', figures)):
+        receipt = json.loads((folder / f'{kind}.json').read_text(encoding='utf-8-sig'))
+        validate_receipt(receipt, stamp, fingerprint, kind, expected, require_pass=True)
+    _validate_final_record(record, fingerprint, pages, figures)
+    from PIL import Image
+    measures = json.loads((folder / 'layout.json').read_text(encoding='utf-8'))['result']['measure']
+    for measure in measures:
+        pid = measure['id']
+        total = measure.get('mobile_height_px')
+        proofs = measure.get('mobile_proofs')
+        if type(total) is not int or total <= 0 or not isinstance(proofs, list) or not proofs:
+            raise ValueError(f'{pid}: 手机分段校样或总高度缺失')
+        offset = 0
+        for proof in proofs:
+            if not isinstance(proof, dict) or proof.get('offset_px') != offset or proof.get('width_px') != 320:
+                raise ValueError(f'{pid}: 手机校样分段不连续')
+            name = proof.get('path')
+            if not isinstance(name, str) or Path(name).name != name:
+                raise ValueError(f'{pid}: 手机校样路径无效')
+            image_path = folder / name
+            if _hash(image_path.read_bytes()) != proof.get('sha256'):
+                raise ValueError(f'{pid}: 手机校样哈希不符')
+            with Image.open(image_path) as image:
+                width, height = image.size
+            if width != 320 or height != min(1000, total - offset):
+                raise ValueError(f'{pid}: 手机校样尺寸或覆盖不符')
+            offset += height
+        if offset != total:
+            raise ValueError(f'{pid}: 手机校样未覆盖整版')
+    def basis(value: object) -> bool:
+        return isinstance(value, str) and len(value.strip()) >= 8
+    if not basis(record.get('basis')):
+        raise ValueError('终审缺少核验依据')
+    for pid in pages:
+        if not basis(record['desktop'][pid].get('basis')):
+            raise ValueError(f'{pid.upper()} 缺少桌面逐版核验依据')
+    mobile = record['mobile'].get('pages')
+    if not isinstance(mobile, dict) or mobile.keys() != set(pages):
+        raise ValueError('终审缺少手机逐版核验依据')
+    for pid in pages:
+        if not basis(mobile[pid]):
+            raise ValueError(f'{pid.upper()} 缺少手机核验依据')
+    for fid in figures:
+        if not basis(record['images'][fid].get('basis')):
+            raise ValueError(f'配图 {fid} 缺少核验依据')
+    return fingerprint
+
+
+def final_status(root: Path, stamp: str) -> dict:
+    root = Path(root).resolve()
+    try:
+        stamp = _day(stamp)
+        fingerprint, _, pages, figures = receipt_context(root, stamp)
+        final_path = root / 'desk' / '版面' / stamp / '终审.json'
+        _require_final_review(final_path, fingerprint, pages, figures)
+        try:
+            validate_automatic_final(root, stamp, json.loads(final_path.read_text(encoding='utf-8-sig')))
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as auto_error:
+            # A tracked archive identical to the checked candidate establishes
+            # that this was already published under the prior review rules.
+            try:
+                tracked = subprocess.run(['git', 'show', f'HEAD:docs/{stamp}.html'], cwd=root,
+                                         capture_output=True, timeout=10, check=True).stdout
+                candidate = (root / 'desk' / '版面' / stamp / '候选' / 'index.html').read_bytes()
+                if tracked != candidate:
+                    raise ValueError('已发布归档与当前候选不一致')
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise ValueError(f'自动终审未通过：{auto_error}；历史发行无法确认：{exc}') from exc
+        return {'ok': True, 'date': stamp, 'fingerprint': fingerprint,
+                'index': f'desk/版面/{stamp}/候选/index.html'}
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+        return {'ok': False, 'date': stamp, 'error': str(exc)}
 
 
 def reviewed_status(root: Path, stamp: str) -> dict:

@@ -173,7 +173,7 @@ def ingest(
 
 
 @mcp.tool(
-    description="Save 版式 JSON, 校对 md, 版面 report, or 核稿/核图 JSON receipt. Receipt requires date, current candidate fingerprint and items covering all actual story/figure IDs, each with status (通过/硬伤/待核) and concrete basis. Run complete review first. kind=版式|校对|版面|核稿|核图.",
+    description="Save 版式 JSON, 校对 md, 版面 report, or 核稿/核图 JSON receipt. Receipt requires date, current candidate fingerprint and items covering all actual story/figure IDs, each with status (通过/硬伤/待核) and concrete basis. Run complete review first. kind=版式|校对|版面|核稿|核图|终审. 终审 requires passing same-fingerprint 核稿 and 核图, measured full-issue review, and independent page-by-page desktop and mobile inspection with concrete basis; use existing final-review JSON fields plus basis on root, every desktop page, every image, and mobile.pages mapping each page ID to its inspection basis.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

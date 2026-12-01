@@ -574,6 +574,17 @@ def cmd_put(args) -> dict:
         return {"ok": False, "error": "need body"}
     if kind == "版式":
         return _save_layout(root, stamp, raw)
+    if kind == "终审":
+        import publish
+        try:
+            record = json.loads(raw)
+            fingerprint = publish.validate_automatic_final(root, stamp, record)
+            dest = root / "desk" / "版面" / stamp / "终审.json"
+            publish._atomic_write(dest, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            return {"ok": True, "cmd": "put", "kind": kind, "path": dest.relative_to(root).as_posix(),
+                    "fingerprint": fingerprint}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return {"ok": False, "error": str(exc)}
     if kind in {"核稿", "核图"}:
         import publish
 
@@ -602,7 +613,7 @@ def cmd_put(args) -> dict:
         dest.write_text(text.rstrip() + "\n", encoding="utf-8")
         rel = str(dest.relative_to(root)).replace("\\", "/")
         return {"ok": True, "cmd": "put", "kind": "版面", "path": rel}
-    return {"ok": False, "error": "kind 必须是 版式／校对／版面／核稿／核图"}
+    return {"ok": False, "error": "kind 必须是 版式／校对／版面／核稿／核图／终审"}
 
 
 def cmd_copy(args) -> dict:

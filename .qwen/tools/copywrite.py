@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import html
 import json
+import os
+import tempfile
 import re
 from datetime import date
+from contextlib import contextmanager
 from pathlib import Path
 
 import api
@@ -69,7 +72,51 @@ def _writer_brief(root: Path) -> str:
     return "\n".join(lines).strip()
 
 
-def write_copy(
+@contextmanager
+def _copy_lock(root: Path, stamp: str):
+    """Serialize single and batch writes for the same edition across processes."""
+    if os.name == "nt":
+        import msvcrt
+    else:
+        import fcntl
+
+    edition.issue_date(stamp)
+    path = root / "schedule" / stamp / "copy.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _copy_busy(stamp: str) -> dict:
+    return {"ok": False, "date": stamp, "error": "本刊期写稿正在进行，请等待结束后再重试；超时不代表后台已停止。",
+            "code": "copy_in_progress"}
+
+
+def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: str,
+               source_path: str, chars: int | None = None) -> dict:
+    with _copy_lock(root, stamp) as acquired:
+        if not acquired:
+            return _copy_busy(stamp)
+        return _write_copy(root, stamp, slug, title, line, kind, source_path, chars)
+
+
+def _write_copy(
     root: Path, stamp: str, slug: str, title: str, line: str, kind: str,
     source_path: str, chars: int | None = None,
 ) -> dict:
@@ -152,7 +199,7 @@ def write_copy(
           f"kicker: {kicker}\nhed: {hed}\ndeck: {deck}\nby: {by}\n"
           f"via: {via}\nsource: {field(source_path)}\nevidence_digest: {edition.story_digest(story)}\n"
           f"chars: {n}\n---\n\n{body.strip()}\n")
-    path.write_text(md, encoding="utf-8")
+    _atomic_text(path, md)
     return {"ok": True, "id": slug, "path": str(path.relative_to(root)).replace("\\", "/"),
             "hed": hed, "line": line, "kind": kind, "chars": n, "target": target, "via": via}
 
@@ -215,12 +262,43 @@ def pack(root: Path, stamp: str) -> dict:
         "path": f"desk/稿件/{stamp}/目录.json",
     }
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "目录.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_text(folder / "目录.json", json.dumps(out, ensure_ascii=False, indent=2))
     return out
 
 
+def _atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+            name = out.name
+            out.write(text)
+        os.replace(name, path)
+    finally:
+        if name:
+            Path(name).unlink(missing_ok=True)
+
+
+def _service_failure(result: dict) -> bool:
+    # An endpoint that produced an empty or malformed completion is a per-story
+    # failure; connection, authentication, HTTP and configuration failures stop
+    # this invocation so we do not repeat the same outage for every story.
+    tried = result.get("tried")
+    if not isinstance(tried, list) or not tried:
+        return result.get("error") == "没有可用写稿 API"
+    content_errors = {"只有思考链、没有正文", "bad completion"}
+    return not all(row.get("stage") == "chat" and row.get("error") in content_errors for row in tried)
+
+
 def copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -> dict:
-    """Write selected evidence records, retaining only matching existing drafts."""
+    with _copy_lock(root, stamp) as acquired:
+        if not acquired:
+            return _copy_busy(stamp)
+        return _copy_materials(root, stamp, ids, force)
+
+
+def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -> dict:
+    """Process selected evidence, preserving accepted drafts and deferred failures."""
     try:
         stories = edition.load_evidence(root, stamp)
     except (ValueError, OSError) as exc:
@@ -233,23 +311,53 @@ def copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -
         return {"ok": False, "error": "没有已选稿件"}
     if len(stories) > MAX_SLOTS:
         return {"ok": False, "error": f"选稿超过 {MAX_SLOTS} 篇"}
-    done = []
-    for st in selected:
+    folder = root / "desk" / "稿件" / stamp
+    failure_dir = folder / ".copy-failures"
+    done, failures = [], []
+    pending = []
+    for index, st in enumerate(selected):
         sid = st["id"]
-        path = root / "desk" / "稿件" / stamp / f"{sid}.md"
+        digest = edition.story_digest(st)
+        path = folder / f"{sid}.md"
+        failure_path = failure_dir / f"{sid}.json"
         if path.is_file() and not force and not want:
             meta, body = parse_front(path.read_text(encoding="utf-8"))
-            if meta.get("evidence_digest") == edition.story_digest(st) and meta.get("kind") == st["kind"] and body.strip():
+            if meta.get("evidence_digest") == digest and meta.get("kind") == st["kind"] and body.strip():
                 done.append({"ok": True, "id": sid, "path": str(path.relative_to(root)).replace("\\", "/"),
                              "kind": meta["kind"], "chars": count_chars(body), "skipped": True})
+                failure_path.unlink(missing_ok=True)
                 continue
-        one = write_copy(root, stamp, sid, st["title"], st["line"], st["kind"], st.get("source") or "")
+        if not want and not force and failure_path.is_file():
+            try:
+                previous = json.loads(failure_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                previous = {}
+            if previous.get("evidence_digest") == digest and previous.get("error"):
+                one = {"ok": False, "id": sid, "error": previous["error"], "deferred": True}
+                done.append(one)
+                failures.append(one)
+                pending.append(sid)
+                continue
+        one = _write_copy(root, stamp, sid, st["title"], st["line"], st["kind"], st.get("source") or "")
         done.append(one)
-        if not one.get("ok"):
-            return {"ok": False, "id": sid, "error": one.get("error") or "copy failed", "done": done}
+        if one.get("ok"):
+            failure_path.unlink(missing_ok=True)
+            continue
+        one.setdefault("id", sid)
+        failures.append(one)
+        pending.append(sid)
+        if _service_failure(one):
+            pending.extend(item["id"] for item in selected[index + 1:])
+            break
+        _atomic_text(failure_path, json.dumps({"evidence_digest": digest,
+                     "error": one.get("error") or "copy failed"}, ensure_ascii=False))
     packed = pack(root, stamp)
-    return {"ok": True, "date": stamp, "n": len(done), "items": done,
-            "total_chars": packed.get("total_chars") or 0, "pack": packed.get("path")}
+    result = {"ok": not failures, "date": stamp, "n": len(done), "items": done,
+              "total_chars": packed.get("total_chars") or 0, "pack": packed.get("path")}
+    if failures:
+        result.update(id=failures[0]["id"], error=failures[0].get("error") or "copy failed",
+                      done=done, failures=failures, pending_ids=pending)
+    return result
 
 
 def copy_lineup(root: Path, stamp: str, ids: str = "", force: bool = False) -> dict:

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import edition
 import publish
+import delivery
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -279,7 +280,7 @@ def editorial_inputs(stamp: str) -> dict[str, str]:
 
 
 def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
-    existing = publish.reviewed_status(ROOT, stamp)
+    existing = publish.final_status(ROOT, stamp)
     if existing.get("ok"):
         return {"outcome": "reused", "fingerprint": existing["fingerprint"], "index": existing["index"]}
     blocker = ""
@@ -287,14 +288,21 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
     if layout.is_file():
         blocker = finish_saved_layout(journal, stamp, attempt, deadline)
         if not blocker:
-            result = publish.reviewed_status(ROOT, stamp)
+            result = publish.final_status(ROOT, stamp)
             if result.get("ok"):
                 return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
             blocker = result["error"]
         journal.record("editor_needed", editorial_blocker=blocker)
     preflight(args, journal, attempt)
     brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
-    prompt = f"刊头日期：{stamp}\n\n{brief}"
+    prompt = f"刊头日期：{stamp}\n\n{brief}\n\n必须交给独立 layout-check 工位逐版检查实际桌面和手机候选，核对核稿、核图及量尺回执后通过 put(kind=终审) 保存当前指纹的终审记录；无法核实时记录具体阻碍及替代动作，不得代填通过。"
+    pending = pending_path(stamp, "candidate")
+    try:
+        previous = json.loads(pending.read_text(encoding="utf-8"))
+        prompt += (f"\n上次在 {previous.get('stage', '未知环节')} 遇阻：{str(previous.get('reason', ''))[:500]}。"
+                   f"恢复动作：{previous.get('resume_action', '核验已保存成果后继续')}。请处理原因并验证，不要原样重复失败操作。")
+    except (OSError, ValueError, TypeError):
+        pass
     if blocker:
         prompt += f"\n本期已有版式。编辑台发现以下待修项，请从对应稿件或版位继续：{blocker}"
     before = editorial_inputs(stamp)
@@ -313,10 +321,10 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                                  progress=lambda: record_desk_progress(journal, stamp))
         record_desk_progress(journal, stamp)
         journal.record("candidate_review", process_exit=code, feedback_turn=turn)
-        result = publish.reviewed_status(ROOT, stamp)
+        result = publish.final_status(ROOT, stamp)
         if not result.get("ok") and layout.is_file():
             blocker = finish_saved_layout(journal, stamp, attempt, deadline)
-            result = {"error": blocker} if blocker else publish.reviewed_status(ROOT, stamp)
+            result = {"error": blocker} if blocker else publish.final_status(ROOT, stamp)
         if result.get("ok"):
             return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
         reason = result.get("error") or "未生成可核验的候选"
@@ -338,11 +346,147 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                 details += "；缺少输入：" + "、".join(missing)
             journal.record("editor_needed", editorial_blocker=details, feedback_turn=2, feedback_used=True)
             prompt = (f"刊头日期：{stamp}\n\n{brief}\n\n已有中间成果，请继续完成本期。"
-                      f"{details}。请针对这些问题补齐或修正，然后重新准备和检查候选。")
+                      f"{details}。请针对这些问题补齐或修正，然后重新准备和检查候选，并交独立 layout-check 工位检查及保存当前指纹终审。")
             continue
         failure = f"候选校验未通过：{reason}" if not code else f"Qwen 退出且无可用候选：{reason}"
         raise FailedRun(failure, retryable=bool(code and transient_qwen_exit(out, err)), process_exit=code)
     raise FailedRun("候选校验未通过")
+
+
+def pending_path(stamp: str, mode: str) -> Path:
+    return ROOT / "schedule" / stamp / (mode + "-pending.json")
+
+
+def set_pending(stamp: str, mode: str, reason: str, stage: str = "startup") -> None:
+    path = pending_path(stamp, mode)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"edition": stamp, "mode": mode, "reason": reason,
+                               "stage": stage, "resume_action": "从失败环节继续，核验既有成果；更换可用来源或处理服务后重试",
+                               "updated_at": now().isoformat()}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def old_candidates(stamp: str) -> list[str]:
+    folder = ROOT / "schedule"
+    if not folder.is_dir():
+        return []
+    candidates = []
+    for issue in folder.iterdir():
+        if not issue.is_dir() or issue.name >= stamp:
+            continue
+        pending = issue / "candidate-pending.json"
+        history = []
+        for path in issue.glob('*/run.json'):
+            try:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                if record.get('mode') in {'candidate', 'delivery_fallback'}:
+                    history.append((path.stat().st_mtime_ns, record))
+            except (OSError, ValueError, TypeError):
+                continue
+        last_time, last = max(history, key=lambda item: item[0]) if history else (0, {})
+        delivered = (last.get('status') == 'succeeded' and last.get('outcome') == 'delivered'
+                     and bool(last.get('github')) and bool(last.get('desktop')))
+        if pending.is_file():
+            pending_time = pending.stat().st_mtime_ns
+            if not delivered or pending_time > last_time:
+                candidates.append((pending_time, issue.name))
+        elif history and not delivered:
+            candidates.append((last_time, issue.name))
+    return [name for _, name in sorted(candidates)]
+
+
+def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
+    journal = Journal(stamp, mode)
+    try:
+        with edition_lock(stamp):
+            try:
+                journal.record("startup", attempt=1, process_exit=None)
+                deadline = time.monotonic() + seconds
+                if mode == "collect":
+                    # Historical editions must never acquire today's live sources.
+                    if edition.issue_date(stamp) <= now().date():
+                        raise FailedRun("刊期已到，不能用事后实时来源补采；保留既有资料")
+                    try:
+                        outcome = collect(journal, stamp, 1, deadline)
+                    except FailedRun as exc:
+                        if not exc.retryable or time.monotonic() + 70 >= deadline:
+                            raise
+                        journal.record("retry_wait", previous_error=str(exc), retry_delay_seconds=10)
+                        time.sleep(10)
+                        outcome = collect(journal, stamp, 2, deadline)
+                    if outcome["outcome"] == "degraded" or (outcome["outcome"] == "no_items" and not outcome.get("materials_total")):
+                        raise FailedRun(outcome.get("message", "采集暂无可用资料"))
+                elif mode == "check":
+                    preflight(args, journal, 1)
+                    outcome = {"outcome": "dependencies_ready"}
+                else:
+                    try:
+                        outcome = candidate(args, journal, stamp, 1, deadline)
+                    except FailedRun as exc:
+                        if not exc.retryable or time.monotonic() + 70 >= deadline:
+                            raise
+                        journal.record("retry_wait", previous_error=str(exc), retry_delay_seconds=10)
+                        time.sleep(10)
+                        outcome = candidate(args, journal, stamp, 2, deadline)
+                    fingerprint = outcome["fingerprint"]
+                    for attempt in (1, 2):
+                        journal.record("delivery", delivery_attempt=attempt)
+                        try:
+                            outcome = delivery.deliver(ROOT, stamp, fingerprint)
+                            if outcome.get("outcome") != "delivered":
+                                raise FailedRun("交付未完成")
+                            break
+                        except (OSError, ValueError, FailedRun) as exc:
+                            if attempt == 2 or time.monotonic() + 190 >= deadline:
+                                raise
+                            journal.record("retry_wait", previous_error=str(exc), retry_delay_seconds=10)
+                            time.sleep(10)
+                pending_path(stamp, mode).unlink(missing_ok=True)
+                journal.record("complete", "succeeded", exit_code=0, **outcome)
+            except Exception as exc:
+                reason = "子进程超过运行时限" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
+                if mode == "check":
+                    journal.record(journal.data["stage"], "failed", exit_code=1, error=reason)
+                else:
+                    failed_stage = journal.data["stage"]
+                    if mode == "candidate":
+                        record_desk_progress(journal, stamp)
+                    set_pending(stamp, mode, reason, failed_stage)
+                    journal.record(failed_stage, "deferred", exit_code=0, error=reason,
+                                   resume="按原周期恢复", process_exit=getattr(exc, "process_exit", None))
+    except Exception as exc:
+        # Lock contention leaves the owner's pending state untouched.
+        journal.record(journal.data["stage"], "failed" if mode == "check" else "deferred",
+                       exit_code=1 if mode == "check" else 0, error=str(exc), resume="按原周期恢复")
+    print(json.dumps({**journal.data, "log": str(journal.path)}, ensure_ascii=True))
+    return journal.data
+
+
+def deliver_last_reviewed(stamp: str, deadline: float) -> None:
+    """Try at most one latest prior finished issue, without presenting it as this issue."""
+    if time.monotonic() + 180 >= deadline:
+        return
+    proofs = [p for p in (ROOT / 'desk' / '版面').glob('*/终审.json') if p.parent.name < stamp]
+    if not proofs:
+        return
+    proof = max(proofs, key=lambda p: p.parent.name)
+    previous = proof.parent.name
+    journal = Journal(previous, 'delivery_fallback')
+    try:
+        with edition_lock(previous):
+            result = publish.final_status(ROOT, previous)
+            if not result.get('ok'):
+                raise FailedRun('最近终审已失效：' + result.get('error', '无法核验'))
+            journal.record('delivery')
+            result = delivery.deliver(ROOT, previous, result['fingerprint'])
+            if result.get('outcome') != 'delivered':
+                raise FailedRun('历史成品补投未完成')
+            pending_path(previous, 'candidate').unlink(missing_ok=True)
+            journal.record('complete', 'succeeded', exit_code=0, **result)
+    except Exception as exc:
+        journal.record('delivery', 'deferred', exit_code=0, error=str(exc), resume='按原周期恢复')
+    print(json.dumps({**journal.data, 'log': str(journal.path)}, ensure_ascii=True))
 
 
 def main() -> int:
@@ -359,38 +503,18 @@ def main() -> int:
     os.environ["PYTHONUTF8"] = "1"
     os.environ["PYTHONIOENCODING"] = "utf-8"
     os.environ["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
-    journal = Journal(stamp, args.mode)
-    deadline = time.monotonic() + (25 * 60 if args.mode == "collect" else 4 * 60 * 60)
-    try:
-        with edition_lock(stamp):
-            for attempt in (1, 2):
-                journal.record("startup", attempt=attempt, process_exit=None)
-                try:
-                    if args.mode == "collect":
-                        outcome = collect(journal, stamp, attempt, deadline)
-                    elif args.mode == "check":
-                        preflight(args, journal, attempt)
-                        outcome = {"outcome": "dependencies_ready"}
-                    else:
-                        outcome = candidate(args, journal, stamp, attempt, deadline)
-                except FailedRun as exc:
-                    if not exc.retryable or attempt == 2 or args.mode == "check" or time.monotonic() + RETRY_DELAY + 60 >= deadline:
-                        raise
-                    journal.record("retry_wait", retry_delay_seconds=RETRY_DELAY,
-                                   previous_error=str(exc), process_exit=exc.process_exit)
-                    time.sleep(RETRY_DELAY)
-                    continue
-                journal.record("complete", "succeeded", exit_code=0, **outcome)
-                break
-    except subprocess.TimeoutExpired:
-        journal.record(journal.data["stage"], "timed_out", exit_code=124, error="子进程超过运行时限")
-    except KeyboardInterrupt:
-        journal.record(journal.data["stage"], "interrupted", exit_code=130, error="任务收到控制中断")
-    except (FailedRun, OSError, ValueError, KeyError) as exc:
-        journal.record(journal.data["stage"], "failed", exit_code=1, error=str(exc),
-                       process_exit=getattr(exc, "process_exit", None))
-    print(json.dumps({**journal.data, "log": str(journal.path)}, ensure_ascii=True))
-    return journal.data["exit_code"]
+    if args.mode != "candidate":
+        result = run_one(args, stamp, args.mode, 25 * 60)
+        return result["exit_code"]
+    # Give the current issue the first opportunity and one oldest pending issue
+    # the second. Each has a separate deadline and edition lock.
+    deadline = time.monotonic() + 4 * 60 * 60
+    old = old_candidates(stamp)[:1]
+    current = run_one(args, stamp, "candidate", (110 if old else 235) * 60)
+    older = run_one(args, old[0], "candidate", 110 * 60) if old else None
+    if current.get("status") == "deferred" and (not older or older.get("status") != "succeeded"):
+        deliver_last_reviewed(stamp, deadline)
+    return 0
 
 
 if __name__ == "__main__":

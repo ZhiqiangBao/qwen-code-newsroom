@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import base64
+import io
 import json
 import os
 import posixpath
 import re
 import shutil
-import subprocess
 import tempfile
 from datetime import date
 from pathlib import Path
@@ -119,6 +120,52 @@ def _package(root: Path, stamp: str, html: str) -> tuple[str, dict[str, bytes]]:
     return TAG.sub(tag, html), files
 
 
+def _image_bytes(src: str, files: dict[str, bytes]) -> bytes:
+    if src.startswith('data:'):
+        try:
+            header, payload = src.split(',', 1)
+            if not header.lower().startswith('data:image/') or not header.lower().endswith(';base64'):
+                raise ValueError('图片 data URL 须为 base64 图片')
+            return base64.b64decode(payload, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ValueError('图片 data URL 无效') from exc
+    if src not in files:
+        raise ValueError(f'图片未包含在候选包：{src}')
+    return files[src]
+
+
+def _check_images(quality: dict, files: dict[str, bytes]) -> None:
+    # Compare decoded pixels, not filenames, encoded bytes, or editorial IDs.
+    from PIL import Image, ImageChops, ImageOps, ImageStat
+    previous = []
+    for page in quality['pages']:
+        for fig in page['figures']:
+            if len(fig['images']) != 1:
+                continue
+            fid = fig['id']
+            data = _image_bytes(fig['images'][0]['src'], files)
+            try:
+                with Image.open(io.BytesIO(data)) as original:
+                    if getattr(original, 'n_frames', 1) != 1:
+                        raise ValueError('动态图片无法固定成报图像，请提供静态图片')
+                    original.load()
+                    rgba = ImageOps.exif_transpose(original).convert('RGBA')
+                    background = Image.new('RGBA', rgba.size, review.PAPER)
+                    image = Image.alpha_composite(background, rgba).convert('RGB')
+                    if image.width < 2 or image.height < 2:
+                        raise ValueError('图片尺寸无效')
+                    aspect = image.width / image.height
+                    image = image.resize((64, 64), Image.Resampling.LANCZOS)
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise ValueError(f'图位 {fid} 图片无法解码：{exc}') from exc
+            for old_id, old_aspect, old_image in previous:
+                if abs(aspect - old_aspect) <= max(aspect, old_aspect) * .01:
+                    mean = sum(ImageStat.Stat(ImageChops.difference(image, old_image)).mean) / 3
+                    if mean < 2:
+                        raise ValueError(f'图位 {old_id} 与 {fid} 使用同一图像内容，请更换其中一张')
+            previous.append((fid, aspect, image))
+
+
 def _fingerprint(stamp: str, evidence: str, files: dict[str, bytes]) -> str:
     obj = {'date': stamp, 'evidence': evidence,
            'files': {name: _hash(data) for name, data in sorted(files.items())}}
@@ -160,6 +207,8 @@ def prepare(root: Path, stamp: str) -> dict:
         html, assets = _package(root, stamp, html)
         edition.check_document(root, stamp, html)
         files = {'index.html': html.encode('utf-8'), **assets}
+        quality = issue_quality.check_issue(html, edition.load_evidence(root, stamp))
+        _check_images(quality, files)
         fingerprint = _fingerprint(stamp, evidence, files)
         base = root / 'desk' / '版面' / stamp
         base.mkdir(parents=True, exist_ok=True)
@@ -197,7 +246,7 @@ def prepare(root: Path, stamp: str) -> dict:
         return {'ok': False, 'cmd': 'prepare', 'date': stamp, 'error': str(exc)}
 
 
-def _require_layout(folder: Path, fingerprint: str, page_ids: list[str]) -> None:
+def _require_layout(folder: Path, fingerprint: str, page_ids: list[str], *, legacy: bool = False) -> None:
     receipt = json.loads((folder / 'layout.json').read_text(encoding='utf-8'))
     if not isinstance(receipt, dict) or receipt.get('fingerprint') != fingerprint:
         raise ValueError('量尺回执缺失或属于另一份候选')
@@ -205,6 +254,8 @@ def _require_layout(folder: Path, fingerprint: str, page_ids: list[str]) -> None
     if (not isinstance(result, dict) or result.get('ok') is not True
         or result.get('errors') or result.get('warnings')):
         raise ValueError('整期版面量尺未通过')
+    if not legacy and result.get('quality_version') != 2:
+        raise ValueError('量尺回执版本过旧，请重新进行全刊 review')
     scale = result.get('scale')
     measures = result.get('measure')
     if (type(scale) is not int or scale < 1 or result.get('page_width_px') != review.PAGE_W
@@ -269,7 +320,7 @@ def _validate_final_record(record: dict, fingerprint: str, page_ids: list[str], 
         raise ValueError('主编尚未确认 320px 版的阅读顺序、导航或出处链接')
 
 
-def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False) -> tuple[str, dict[str, bytes], list[str], set[str]]:
+def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False, legacy: bool = False) -> tuple[str, dict[str, bytes], list[str], set[str]]:
     folder = root / 'desk' / '版面' / stamp / '候选'
     if not folder.resolve().is_relative_to(root):
         raise ValueError('candidate directory escapes project root')
@@ -308,12 +359,14 @@ def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False) -
             raise ValueError('成报、图片或样式已修改，需要重新打包校样')
     document = files['index.html'].decode('utf-8')
     edition.check_document(root, stamp, document)
-    quality = issue_quality.check_issue(document, edition.load_evidence(root, stamp))
+    quality = issue_quality.check_issue(document, edition.load_evidence(root, stamp), legacy=legacy)
     if not quality['ok']:
         raise ValueError('成报硬指标未通过：' + '；'.join(quality['errors']))
+    if not legacy:
+        _check_images(quality, files)
     pages = [page['id'] for page in quality['pages']]
     figures = {figure['id'].strip() for page in quality['pages'] for figure in page['figures']}
-    _require_layout(folder.parent, fingerprint, pages)
+    _require_layout(folder.parent, fingerprint, pages, legacy=legacy)
     return fingerprint, files, pages, figures
 
 
@@ -327,8 +380,80 @@ def receipt_context(root: Path, stamp: str) -> tuple[str, set[str], list[str], s
     return fingerprint, stories, pages, figures
 
 
+def receipt_details(root: Path, stamp: str) -> dict:
+    """Describe the exact objects the work stations must inspect and sign."""
+    root = Path(root).resolve()
+    stamp = _day(stamp)
+    fingerprint, files, _, _ = _reviewed_candidate(root, stamp, check_inputs=True)
+    evidence = edition.load_evidence(root, stamp)
+    quality = issue_quality.check_issue(files['index.html'].decode('utf-8'), evidence)
+    stories, figures, pages = {}, {}, {}
+    for page in quality['pages']:
+        pid = page['id']
+        anchors = [story.get('anchor', '') for story in page['stories'] if len(story.get('anchor', '')) >= 6]
+        if not anchors:
+            raise ValueError(f'{pid} 缺少可核对的正文片段')
+        pages[pid] = {'anchors': anchors}
+        for story in page['stories']:
+            sid = story['id']
+            path = root / 'desk' / '稿件' / stamp / (sid + '.md')
+            if not path.resolve().is_relative_to(root) or not path.is_file() or not path.read_text(encoding='utf-8-sig').strip():
+                raise ValueError(f'稿件 {sid} 尚未落盘；请写入 desk/稿件/{stamp}/{sid}.md 并重新拼版')
+            import copywrite
+            meta, body = copywrite.parse_front(path.read_text(encoding='utf-8-sig'))
+            if (meta.get('id') != sid or meta.get('evidence_digest') != edition.story_digest(evidence[sid])
+                or _hash(re.sub(r'\s+', '', body).encode('utf-8')) != story['body_sha256']):
+                raise ValueError(f'稿件 {sid} 与当前证据或成报正文不一致，请重新拼版并 review')
+            refs = [{'url': next(src['url'] for src in evidence[sid]['sources'] if src['id'] == ref['source']),
+                     'locator': ref['locator']} for fact in evidence[sid]['facts'] for ref in fact['refs']]
+            stories[sid] = {'page': pid, 'anchor': story['anchor'], 'draft': path.relative_to(root).as_posix(),
+                            'draft_sha256': _hash(path.read_bytes()), 'sources': refs}
+        for fig in page['figures']:
+            image = fig['images'][0]
+            figures[fig['id'].strip()] = {'page': pid, 'story_id': fig['story_id'], 'kind': fig['kind'],
+                'image_src': image['src'], 'image_sha256': _hash(_image_bytes(image['src'], files)),
+                'source_url': fig['source'], 'origin': fig['origin'],
+                'caption_anchor': re.sub(r'\s+', ' ', fig['caption']).strip()[:12]}
+            if len(figures[fig['id'].strip()]['caption_anchor']) < 6:
+                raise ValueError(f"图位 {fig['id']} 的图注过短，请补充可核对的内容")
+    return {'date': stamp, 'fingerprint': fingerprint, 'pages': pages, 'stories': stories, 'figures': figures}
+
+
+def _detail(value: object, label: str) -> str:
+    if not isinstance(value, str) or len(value.strip()) < 12:
+        raise ValueError(f'{label}须至少 12 字，写明具体检查对象和观察结果')
+    value = value.strip()
+    if re.search(r'占位|待填|待核|无法核|不清楚', value, re.I):
+        raise ValueError(f'{label}含待核或否定内容，不能标为通过')
+    return value
+
+
+def _https(value: object) -> bool:
+    if not isinstance(value, str) or any(c.isspace() for c in value):
+        return False
+    try:
+        url = urlsplit(value)
+        return url.scheme == 'https' and bool(url.hostname and url.path.strip('/')) and not url.username
+    except ValueError:
+        return False
+
+
+def _distinct(texts: list[tuple[str, str]], identifiers: set[str], label: str) -> None:
+    seen = {}
+    for key, value in texts:
+        normalized = value.casefold()
+        for ident in sorted(identifiers, key=len, reverse=True):
+            normalized = re.sub(re.escape(ident.casefold()), '', normalized)
+        normalized = re.sub(r'[\W_]+', '', normalized)
+        if len(normalized) < 8:
+            raise ValueError(f'{label} {key} 缺少除对象片段外的具体检查结果')
+        if normalized in seen:
+            raise ValueError(f'{label} {seen[normalized]} 与 {key} 使用相同套话，请填写各自检查结果')
+        seen[normalized] = key
+
+
 def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, expected: set[str],
-                     *, require_pass: bool = False) -> None:
+                     *, root: Path, require_pass: bool = False) -> None:
     if not isinstance(record, dict) or record.get('date') != stamp:
         raise ValueError(f'{kind}回执日期不符')
     if record.get('fingerprint') != fingerprint:
@@ -339,30 +464,53 @@ def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, ex
     missing, extra = expected - items.keys(), items.keys() - expected
     if missing or extra:
         raise ValueError(f'{kind}回执 ID 不符：缺少 {sorted(missing)}；多出 {sorted(extra)}')
+    context = receipt_details(root, stamp)
+    if context['fingerprint'] != fingerprint:
+        raise ValueError('候选已改变，请重新检查')
+    details = context['stories' if kind == '核稿' else 'figures']
+    observations = []
     for item_id, item in items.items():
         if not isinstance(item, dict) or item.get('status') not in {'通过', '硬伤', '待核'}:
             raise ValueError(f'{kind} {item_id} 状态无效')
-        if not isinstance(item.get('basis'), str) or len(item['basis'].strip()) < 8:
-            raise ValueError(f'{kind} {item_id} 缺少具体原件或校样依据')
-        if require_pass and item['status'] != '通过':
-            raise ValueError(f"{kind} {item_id} {item['status']}：{item['basis']}")
+        if item['status'] != '通过':
+            if not isinstance(item.get('basis'), str) or not item['basis'].strip():
+                raise ValueError(f'{kind} {item_id} 请说明待核事项及下一步')
+            if require_pass:
+                raise ValueError(f"{kind} {item_id} {item['status']}：{item['basis']}")
+            continue
+        observation = _detail(item.get('basis'), f'{kind} {item_id} 依据')
+        observations.append((item_id, observation))
+        actual = details[item_id]
+        anchor = actual['anchor' if kind == '核稿' else 'caption_anchor']
+        if anchor not in observation:
+            raise ValueError(f'{kind} {item_id} 依据须引用实际正文或图注片段并说明检查结果')
+        fields = ('page', 'draft_sha256') if kind == '核稿' else ('page', 'story_id', 'image_sha256')
+        for key in fields:
+            if item.get(key) != actual[key]:
+                raise ValueError(f'{kind} {item_id} 的 {key} 与当前候选不符；查看当前对象后重填')
+        if kind == '核稿':
+            if {'url': item.get('source_url'), 'locator': item.get('source_locator')} not in actual['sources']:
+                raise ValueError(f'核稿 {item_id} 的原件和定位不在该稿证据表；打开原件并填写对应位置')
+        elif actual['kind'].startswith('official-'):
+            if item.get('source_url') != actual['source_url'] or not _https(item.get('rights_url')):
+                raise ValueError(f'核图 {item_id} 须填写实际来源及可定位的 HTTPS 使用条件链接')
+            rights = _detail(item.get('rights_basis'), f'核图 {item_id} 使用依据')
+            if (issue_quality.DENIED_RIGHTS.search(rights) or issue_quality.DENIED_RIGHTS.search(actual['origin'])
+                or not re.search(r'允许|授权|许可|可使用|可转载|可复制|获准|公有领域|public domain|creative commons|\bcc[ -]by\b', rights, re.I)):
+                raise ValueError(f'核图 {item_id} 须写明允许本刊使用的具体条款；无法确认则标待核')
+    anchors = {item['anchor' if kind == '核稿' else 'caption_anchor'] for item in details.values()}
+    _distinct(observations, expected | anchors, kind)
 
 
 def _require_station_receipts(root: Path, stamp: str, fingerprint: str, stories: set[str],
                               pages: list[str], figures: set[str]) -> None:
     folder = root / 'desk' / '版面' / stamp
-    # A previously signed final review is an existing, stricter compatibility path.
-    try:
-        _require_final_review(folder / '终审.json', fingerprint, pages, figures)
-        return
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        pass
     for kind, expected in (('核稿', stories), ('核图', figures)):
         path = folder / f'{kind}.json'
         if not path.is_file():
             raise ValueError(f'缺少{kind}回执：{path.relative_to(root).as_posix()}')
         record = json.loads(path.read_text(encoding='utf-8-sig'))
-        validate_receipt(record, stamp, fingerprint, kind, expected, require_pass=True)
+        validate_receipt(record, stamp, fingerprint, kind, expected, root=root, require_pass=True)
 
 
 def validate_automatic_final(root: Path, stamp: str, record: object) -> str:
@@ -370,7 +518,7 @@ def validate_automatic_final(root: Path, stamp: str, record: object) -> str:
     folder = root / 'desk' / '版面' / stamp
     for kind, expected in (('核稿', stories), ('核图', figures)):
         receipt = json.loads((folder / f'{kind}.json').read_text(encoding='utf-8-sig'))
-        validate_receipt(receipt, stamp, fingerprint, kind, expected, require_pass=True)
+        validate_receipt(receipt, stamp, fingerprint, kind, expected, root=root, require_pass=True)
     _validate_final_record(record, fingerprint, pages, figures)
     from PIL import Image
     measures = json.loads((folder / 'layout.json').read_text(encoding='utf-8'))['result']['measure']
@@ -397,48 +545,73 @@ def validate_automatic_final(root: Path, stamp: str, record: object) -> str:
             offset += height
         if offset != total:
             raise ValueError(f'{pid}: 手机校样未覆盖整版')
-    def basis(value: object) -> bool:
-        return isinstance(value, str) and len(value.strip()) >= 8
-    if not basis(record.get('basis')):
-        raise ValueError('终审缺少核验依据')
-    for pid in pages:
-        if not basis(record['desktop'][pid].get('basis')):
-            raise ValueError(f'{pid.upper()} 缺少桌面逐版核验依据')
+    _detail(record.get('basis'), '终审依据')
+    desktop = [(pid, _detail(record['desktop'][pid].get('basis'), f'{pid.upper()} 桌面依据')) for pid in pages]
     mobile = record['mobile'].get('pages')
     if not isinstance(mobile, dict) or mobile.keys() != set(pages):
         raise ValueError('终审缺少手机逐版核验依据')
-    for pid in pages:
-        if not basis(mobile[pid]):
-            raise ValueError(f'{pid.upper()} 缺少手机核验依据')
-    for fid in figures:
-        if not basis(record['images'][fid].get('basis')):
-            raise ValueError(f'配图 {fid} 缺少核验依据')
+    mobile_notes = [(pid, _detail(mobile[pid], f'{pid.upper()} 手机依据')) for pid in pages]
+    image_notes = [(fid, _detail(record['images'][fid].get('basis'), f'配图 {fid} 依据')) for fid in figures]
+    # A generic sentence repeated with only an ID changed is not an observation.
+    details = receipt_details(root, stamp)
+    ids = set(pages) | figures | {a for page in details['pages'].values() for a in page['anchors']} | {fig['caption_anchor'] for fig in details['figures'].values()}
+    for pid, note in desktop + mobile_notes:
+        if not any(anchor in note for anchor in details['pages'][pid]['anchors']):
+            raise ValueError(f'{pid.upper()} 终审依据须引用本版正文片段，再说明检查结果')
+    for fid, note in image_notes:
+        if details['figures'][fid]['caption_anchor'] not in note:
+            raise ValueError(f'配图 {fid} 终审依据须引用实际图注片段，再说明图文和校样检查结果')
+    for measure in measures:
+        columns = measure.get('columns')
+        if not isinstance(columns, list):
+            raise ValueError(f"{measure['id']}: 缺少栏末量尺结果，请重新 review")
+        if columns:
+            try:
+                worst = max(columns, key=lambda row: row['column_bottom_gap_px'])
+                checked = record['desktop'][measure['id']]
+                if (abs(checked['column_bottom_gap_px'] - worst['column_bottom_gap_px']) > .1
+                    or abs(checked['column_width_px'] - worst['column_width_px']) > .1):
+                    raise ValueError(f"{measure['id']}: 栏末高差或栏宽与量尺不符")
+            except (KeyError, TypeError) as exc:
+                raise ValueError(f"{measure['id']}: 栏末量尺无效，请重新 review") from exc
+    _distinct(desktop, ids, '桌面终审')
+    _distinct(mobile_notes, ids, '手机终审')
+    _distinct(image_notes, ids, '配图终审')
     return fingerprint
+
+
+def _confirm_published(stamp: str, files: dict[str, bytes]) -> None:
+    # Only the actual public archive and every asset can establish prior publication.
+    from delivery import SITE
+    from urllib.request import Request, urlopen
+    for name, data in files.items():
+        published = stamp + '.html' if name == 'index.html' else name
+        request = Request(SITE + published, headers={'Cache-Control': 'no-cache', 'User-Agent': 'MondayTimes-Review'})
+        with urlopen(request, timeout=10) as response:
+            if response.read(len(data) + 1) != data:
+                raise ValueError(f'线上归档或资源不同：{published}')
 
 
 def final_status(root: Path, stamp: str) -> dict:
     root = Path(root).resolve()
     try:
         stamp = _day(stamp)
-        fingerprint, _, pages, figures = receipt_context(root, stamp)
         final_path = root / 'desk' / '版面' / stamp / '终审.json'
-        _require_final_review(final_path, fingerprint, pages, figures)
+        record = json.loads(final_path.read_text(encoding='utf-8-sig'))
+        legacy_published = False
         try:
-            validate_automatic_final(root, stamp, json.loads(final_path.read_text(encoding='utf-8-sig')))
+            fingerprint = validate_automatic_final(root, stamp, record)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as auto_error:
-            # A tracked archive identical to the checked candidate establishes
-            # that this was already published under the prior review rules.
             try:
-                tracked = subprocess.run(['git', 'show', f'HEAD:docs/{stamp}.html'], cwd=root,
-                                         capture_output=True, timeout=10, check=True).stdout
-                candidate = (root / 'desk' / '版面' / stamp / '候选' / 'index.html').read_bytes()
-                if tracked != candidate:
-                    raise ValueError('已发布归档与当前候选不一致')
-            except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                raise ValueError(f'自动终审未通过：{auto_error}；历史发行无法确认：{exc}') from exc
-        return {'ok': True, 'date': stamp, 'fingerprint': fingerprint,
+                fingerprint, files, pages, figures = _reviewed_candidate(root, stamp, check_inputs=True, legacy=True)
+                _validate_final_record(record, fingerprint, pages, figures)
+                _confirm_published(stamp, files)
+                legacy_published = True
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise ValueError(f'自动终审未通过：{auto_error}；无法确认线上已发布字节：{exc}') from exc
+        return {'ok': True, 'date': stamp, 'fingerprint': fingerprint, 'legacy_published': legacy_published,
                 'index': f'desk/版面/{stamp}/候选/index.html'}
-    except (OSError, ValueError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError, TypeError, KeyError) as exc:
         return {'ok': False, 'date': stamp, 'error': str(exc)}
 
 
@@ -459,10 +632,13 @@ def run(root: Path, stamp: str, approval: str = '', final_review: Path | None = 
     root = Path(root).resolve()
     try:
         stamp = _day(stamp)
-        fingerprint, files, pages, figures = _reviewed_candidate(root, stamp)
+        fingerprint, files, pages, figures = _reviewed_candidate(root, stamp, check_inputs=True)
         if approval != fingerprint:
             raise ValueError('approval does not match current candidate fingerprint')
-        _require_final_review(final_review, fingerprint, pages, figures)
+        if final_review is None:
+            raise ValueError('缺少同一候选的终审记录，请提供 --final-review')
+        record = json.loads(final_review.read_text(encoding='utf-8-sig'))
+        validate_automatic_final(root, stamp, record)
         site = (root / 'docs').resolve()
         if not site.is_relative_to(root):
             raise ValueError('docs directory escapes project root')

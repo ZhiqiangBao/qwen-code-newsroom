@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
+import hashlib
 import re
 from urllib.parse import urlsplit
 
 import catalog
+
+DENIED_RIGHTS = re.compile(
+    r"未经|未获|无授权|无许可|无使用权|不允许|禁止|不能使用|不可使用|缺少授权|未授权|待授权|未取得|"
+    r"(?:没有|缺乏|缺少|尚无|尚未|不具备|未明确|未获得).{0,8}(?:授权|许可|允许|使用权)|"
+    r"(?:not|no|without)\s+(?:authorized|authorised|permission|license|licence)", re.I)
 
 PAGE_LINES = {"b": "人工智能", "c": "科技", "d": "娱乐", "e": "评论", "f": "动漫"}
 
@@ -55,7 +61,7 @@ class _IssueReader(HTMLParser):
                 if tag == "figure":
                     self.figure = {"images": [], "caption": "", "wide": "wide" in classes,
                                    "id": attrs.get("data-figure-id") or "", "kind": attrs.get("data-image-kind") or "",
-                                   "origin": attrs.get("data-image-origin") or "", "source": attrs.get("data-image-source") or "", "links": []}
+                                   "origin": attrs.get("data-image-origin") or "", "source": attrs.get("data-image-source") or "", "story_id": self.story["id"], "links": []}
                     self.page["figures"].append(self.figure)
                 if tag == "img":
                     if self.figure is None:
@@ -109,7 +115,7 @@ class _IssueReader(HTMLParser):
                 break
 
 
-def check_issue(document: str, stories: dict) -> dict:
+def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
     reader = _IssueReader()
     reader.feed(document)
     reader.close()
@@ -170,7 +176,7 @@ def check_issue(document: str, stories: dict) -> dict:
             body = "\n".join(item["paragraphs"])
             chars = catalog.count_chars(body)
             han = len(re.findall(r"[\u4e00-\u9fff]", body))
-            item.update(kind=kind, line=line, body_chars=chars, han=han)
+            item.update(kind=kind, line=line, body_chars=chars, han=han, body_sha256=hashlib.sha256(re.sub(r"\s+", "", body).encode("utf-8")).hexdigest(), anchor=re.sub(r"\s+", " ", body).strip()[:12])
             del item["paragraphs"], item["started"]
             item["flow"] = sorted(item["flow"])
             page_chars += chars
@@ -222,6 +228,9 @@ def check_issue(document: str, stories: dict) -> dict:
                     https_source = url.scheme == "https" and bool(url.hostname and url.path.strip("/")) and not url.username
                 except ValueError:
                     https_source = False
+                if not legacy and DENIED_RIGHTS.search(fig["origin"]):
+                    errors.append(f"{pid} 官方配图 {fid} 的使用依据含未授权或禁止使用；补充适用授权或更换图片")
+                    valid = False
                 if not https_source or source not in fig["links"] or not fig["origin"].strip() or "公开资料" not in fig["caption"]:
                     errors.append(f"{pid} 官方配图须注明发布方及使用依据、提供 HTTPS 原件链接与公开资料标识")
                     valid = False

@@ -506,6 +506,9 @@ def _save_layout(root: Path, stamp: str, raw: str) -> dict:
         raise ValueError("版式须包含 pages 数组及可选的 figures 数组")
     stories = edition.load_evidence(root, stamp)
     packed = copywrite.pack(root, stamp)
+    quality = packed["quality"]
+    if not quality["ok"]:
+        return {"ok": False, "error": "正文预审未通过，请按稿件 ID 返工后再分版", "quality": quality}
     drafts = {item["id"]: item for item in packed["items"]}
 
     page_ids = set()
@@ -565,6 +568,20 @@ def _save_layout(root: Path, stamp: str, raw: str) -> dict:
             "n_slots": len(placements), "ids": list(placements)}
 
 
+def _record_review_feedback(root: Path, stamp: str, kind: str, error: str) -> None:
+    """Keep the station's rejection available when the next editor session resumes."""
+    import publish
+    manifest = root / "desk" / "版面" / stamp / "候选" / "manifest.json"
+    if manifest.is_file():
+        try:
+            fingerprint = json.loads(manifest.read_text(encoding="utf-8"))["fingerprint"]
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+        target = root / "schedule" / stamp / f"{kind}-feedback.json"
+        publish._atomic_write(target, json.dumps({"fingerprint": fingerprint, "error": error},
+                                                 ensure_ascii=False).encode("utf-8"))
+
+
 def cmd_put(args) -> dict:
     stamp = _stamp(args.date)
     kind = (args.kind or "").strip()
@@ -581,9 +598,11 @@ def cmd_put(args) -> dict:
             fingerprint = publish.validate_automatic_final(root, stamp, record)
             dest = root / "desk" / "版面" / stamp / "终审.json"
             publish._atomic_write(dest, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            (root / "schedule" / stamp / f"{kind}-feedback.json").unlink(missing_ok=True)
             return {"ok": True, "cmd": "put", "kind": kind, "path": dest.relative_to(root).as_posix(),
                     "fingerprint": fingerprint}
         except (OSError, ValueError, TypeError, KeyError) as exc:
+            _record_review_feedback(root, stamp, kind, str(exc))
             return {"ok": False, "error": str(exc)}
     if kind in {"核稿", "核图"}:
         import publish
@@ -591,12 +610,14 @@ def cmd_put(args) -> dict:
         try:
             record = json.loads(raw)
             fingerprint, stories, _, figures = publish.receipt_context(root, stamp)
-            publish.validate_receipt(record, stamp, fingerprint, kind, stories if kind == "核稿" else figures)
+            publish.validate_receipt(record, stamp, fingerprint, kind, stories if kind == "核稿" else figures, root=root)
             dest = root / "desk" / "版面" / stamp / f"{kind}.json"
             publish._atomic_write(dest, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            (root / "schedule" / stamp / f"{kind}-feedback.json").unlink(missing_ok=True)
             return {"ok": True, "cmd": "put", "kind": kind, "path": dest.relative_to(root).as_posix(),
                     "fingerprint": fingerprint, "n": len(record["items"])}
         except (OSError, ValueError, TypeError, KeyError) as exc:
+            _record_review_feedback(root, stamp, kind, str(exc))
             return {"ok": False, "error": str(exc)}
     if kind == "校对":
         dest = root / "desk" / "校对" / f"{stamp}.md"
@@ -670,8 +691,23 @@ def cmd_prepare(args) -> dict:
     return site.prepare(Path(args.root), _stamp(args.date))
 
 
+def cmd_review_inputs(args) -> dict:
+    import publish
+    stamp = _stamp(args.date)
+    context = publish.receipt_details(Path(args.root), stamp)
+    group = args.group
+    objects = context[group]
+    if args.id:
+        if args.id not in objects:
+            raise ValueError(f"当前候选缺少 {group} 对象 {args.id}")
+        objects = {args.id: objects[args.id]}
+    return {"ok": True, "fingerprint": context["fingerprint"], "layout": f"desk/版面/{stamp}/layout.json",
+            "candidate": f"desk/版面/{stamp}/候选/index.html", group: objects}
+
+
 def cmd_review(args) -> dict:
     import issue_quality
+    import publish
     import review as layout_review
 
     stamp = _stamp(args.date)
@@ -682,7 +718,12 @@ def cmd_review(args) -> dict:
     fingerprint = json.loads(manifest.read_text(encoding="utf-8"))["fingerprint"]
     index = candidate / "index.html"
     quality = issue_quality.check_issue(index.read_text(encoding="utf-8"), edition.load_evidence(root, stamp))
-    result = layout_review.run(index, out, pages=args.pages or "")
+    # The same static failures already block the whole issue. Render proofs
+    # after correction; a targeted page preview is still available for repair.
+    if not args.pages and not quality["ok"]:
+        result = {"ok": False, "errors": [], "measure": []}
+    else:
+        result = layout_review.run(index, out, pages=args.pages or "")
     result["issue"] = quality
     result["ok"] = result.get("ok") is True and quality["ok"]
     result["fingerprint"] = fingerprint
@@ -691,6 +732,8 @@ def cmd_review(args) -> dict:
         if current != fingerprint:
             return {"ok": False, "error": "量尺时候选已变化，请打开最新候选页"}
         _write(out / "layout.json", {"fingerprint": fingerprint, "result": result})
+        if result["ok"]:
+            result["receipt_details"] = publish.receipt_details(root, stamp)
     return result
 
 
@@ -1302,6 +1345,12 @@ def main() -> None:
     rev.add_argument("--date", default=None)
     rev.add_argument("--pages", default="")
     rev.set_defaults(func=cmd_review)
+
+    refs = sub.add_parser("review-inputs", help="读取已过整期量尺的核验对象，无须重复出图")
+    refs.add_argument("--date", required=True)
+    refs.add_argument("--group", required=True, choices=("stories", "figures", "pages"))
+    refs.add_argument("--id", default="")
+    refs.set_defaults(func=cmd_review_inputs)
 
     mats = sub.add_parser("materials", help="列出素材路径，不含正文")
     mats.add_argument("--date", default=None)

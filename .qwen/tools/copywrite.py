@@ -22,6 +22,50 @@ def count_chars(text: str) -> int:
     return catalog.count_chars(text)
 
 
+def _target(story: dict) -> int:
+    nominal = {"快讯": 140, "普通": 550, "深挖": 1400, "分析": 2600, "评论": 900}[story["kind"]]
+    return story.get("target_chars") or min(nominal, max(120, 120 * len(story["facts"])))
+
+
+def _body_quality(story: dict, body: str, target: int | None = None) -> dict:
+    """Match issue_quality's body count and its separate heavy-story Han count."""
+    body = clean_copy_body(body)
+    chars = count_chars(body)
+    han = len(re.findall(r"[\u4e00-\u9fff]", body))
+    goal = target if target is not None else _target(story)
+    minimum = 350 if story["kind"] == "普通" else 1
+    errors = []
+    if chars < minimum:
+        errors.append(f"正文 {chars} 字，不足 {minimum} 字")
+    if story["kind"] in {"分析", "深挖"} and goal >= 2500 and han < 2500:
+        errors.append(f"重稿正文 {han} 个汉字，不足 2500 个汉字")
+    return {"ok": not errors, "body_chars": chars, "han": han, "target": goal, "errors": errors}
+
+
+def _advice(story: dict) -> str:
+    return (f"对 {story['id']}（{story['title']}）安排 {story['line']} 线定向补抓原件，"
+            "核实时间线、多方表态和可比数字并更新证据表；若不足，从该线 feed 的窗口内候选中"
+            "选择有原文且可核实的其他选题，核对后替换并重新预算。不要补造事实或重复填充。")
+
+
+def _plan_quality(stories: dict) -> dict:
+    rows = [{"id": st["id"], "target": _target(st), "kind": st["kind"]} for st in stories.values()]
+    total = sum(row["target"] for row in rows)
+    missing = [row["id"] for row in rows if row["kind"] == "普通" and row["target"] < 350]
+    heavy = [row["id"] for row in rows if row["kind"] in {"分析", "深挖"} and row["target"] >= 2500]
+    errors = []
+    if total < 18000:
+        errors.append(f"约稿合计 {total} 字，不足 18000 字，缺口 {18000 - total} 字")
+    if missing:
+        errors.append("普通稿约稿不足 350 字：" + "、".join(missing))
+    if not heavy:
+        errors.append("未安排目标至少 2500 字的分析或深挖重稿")
+    return {"ok": not errors, "target_total": total, "heavy_ids": heavy, "errors": errors,
+            "items": rows, "actions": [{"id": sid, "action": _advice(stories[sid])}
+                                       for sid in missing + ([] if heavy else [row["id"] for row in rows if row["kind"] in {"分析", "深挖"}])],
+            "action": "按版位重新预算并更新 target_chars；只给证据充分的稿件增加篇幅，先补证或替换选题。" if errors else ""}
+
+
 FRONT_LEAK = re.compile(r"^(kicker|hed|deck|by)\s*:", re.I)
 
 
@@ -118,7 +162,7 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
 
 def _write_copy(
     root: Path, stamp: str, slug: str, title: str, line: str, kind: str,
-    source_path: str, chars: int | None = None,
+    source_path: str, chars: int | None = None, minimum_chars: int = 0, recovery: bool = False,
 ) -> dict:
     """Write only a selected, validated evidence record; never read raw materials."""
     try:
@@ -132,8 +176,7 @@ def _write_copy(
     line = story["line"]
     title = story["title"]
     source_path = story.get("source") or ""
-    nominal = {"快讯": 140, "普通": 550, "深挖": 1400, "分析": 2600, "评论": 900}[kind]
-    target = chars or story.get("target_chars") or min(nominal, max(120, 120 * len(story["facts"])))
+    target = chars or _target(story)
     source_names = {source["id"]: source["name"] for source in story["sources"]}
     facts = []
     for fact in story["facts"]:
@@ -155,6 +198,9 @@ def _write_copy(
             "每段注明具体出处。快讯只写一条消息。\n已核事实：\n" + "\n".join(facts)
             + "\n来源：\n" + sources + analysis
             + "\n按格式输出：\n---\nkicker: 栏目\nhed: 标题\ndeck: 导语\nby: 本报综合\n---\n\n正文")
+    if recovery or minimum_chars:
+        user += ("\n本次是定向返工：先按已核事实的时间顺序和各方材料重构，再用具名来源解释比较与证据边界。"
+                 "不要重复事实、编造或用空泛背景凑篇幅；不足以支撑时停止。")
     messages = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
     role = "analysis" if kind == "分析" else "ordinary"
     result = api.complete(messages, role=role)
@@ -172,6 +218,10 @@ def _write_copy(
             issues.append("混入内部文字或写作过程")
         if kind in {"分析", "深挖"} and len(re.split(r"\n\s*\n", body.strip())) < 3:
             issues.append("请用不同段落交代变化、证据与尚不能确认的部分")
+        quality = _body_quality(story, body, target)
+        issues.extend(quality["errors"])
+        if minimum_chars and quality["body_chars"] < minimum_chars:
+            issues.append(f"返工正文须超过原稿，至少 {minimum_chars} 字")
         filler = STYLE_RE.search(public)
         if filler:
             issues.append(f"删去『{filler.group(1)}』，以事实或具名解释替代")
@@ -180,10 +230,11 @@ def _write_copy(
         if not issues:
             break
         if attempt:
-            return {"ok": False, "id": slug, "error": "；".join(issues)}
+            return {"ok": False, "id": slug, "error": "；".join(issues),
+                    "quality": quality, "action": _advice(story)}
         # Keep the original evidence and editorial instructions in the retry.
         result = api.complete(messages + [{"role": "assistant", "content": text},
-            {"role": "user", "content": "请修正：" + "；".join(issues) + "。只能使用上面的事实与来源。"}], role=role)
+            {"role": "user", "content": "请重新组织事实，用可核对的时间线、比较和证据边界补足问题：" + "；".join(issues) + "。只能使用上面的事实与来源；材料不足时不要凑字数或编造。"}], role=role)
     def field(value: str) -> str:
         return re.sub(r"[\r\n]+", " ", str(value or "")).strip()
     hed = field(meta.get("hed") or title)
@@ -191,7 +242,7 @@ def _write_copy(
     deck = field(meta.get("deck") or "")
     by = field(meta.get("by") or "本报综合")
     via = field(result.get("via") or "")
-    n = count_chars(body + hed + deck)
+    n = count_chars(body)
     dest = root / "desk" / "稿件" / stamp
     dest.mkdir(parents=True, exist_ok=True)
     path = dest / f"{slug}.md"
@@ -201,7 +252,7 @@ def _write_copy(
           f"chars: {n}\n---\n\n{body.strip()}\n")
     _atomic_text(path, md)
     return {"ok": True, "id": slug, "path": str(path.relative_to(root)).replace("\\", "/"),
-            "hed": hed, "line": line, "kind": kind, "chars": n, "target": target, "via": via}
+            "hed": hed, "line": line, "kind": kind, "chars": n, "target": target, "via": via, "quality": quality}
 
 
 def _kind_from_stem(stem: str) -> str:
@@ -226,7 +277,7 @@ def pack(root: Path, stamp: str) -> dict:
             meta, body = parse_front(path.read_text(encoding="utf-8"))
             body = clean_copy_body(body)
             story = stories.get(path.stem)
-            if (not story or not body or meta.get("id") != path.stem
+            if (not story or not body or meta.get("id") != path.stem or meta.get("kind") != story["kind"]
                     or meta.get("evidence_digest") != edition.story_digest(story)):
                 continue
             kind = meta.get("kind") or _kind_from_stem(path.stem)
@@ -261,9 +312,44 @@ def pack(root: Path, stamp: str) -> dict:
         "total_chars": sum(i["chars"] for i in items),
         "path": f"desk/稿件/{stamp}/目录.json",
     }
+    out["quality"] = _edition_quality(root, stories, items)
     folder.mkdir(parents=True, exist_ok=True)
     _atomic_text(folder / "目录.json", json.dumps(out, ensure_ascii=False, indent=2))
     return out
+
+
+def _edition_quality(root: Path, stories: dict, items: list) -> dict:
+    by_id = {item["id"]: item for item in items}
+    rows = []
+    for sid, story in stories.items():
+        item = by_id.get(sid)
+        if item:
+            _, body = parse_front((root / item["path"]).read_text(encoding="utf-8"))
+            row = {"id": sid, **_body_quality(story, body)}
+        else:
+            row = {"id": sid, "ok": False, "body_chars": 0, "han": 0,
+                   "target": _target(story), "errors": ["缺少有效成稿"]}
+        rows.append(row)
+    total = sum(row["body_chars"] for row in rows)
+    heavy = [row["id"] for row in rows if row["ok"] and row["han"] >= 2500
+             and stories[row["id"]]["kind"] in {"分析", "深挖"}]
+    errors = []
+    if total < 18000:
+        errors.append(f"全刊正文 {total} 字，不足 18000 字，缺口 {18000 - total} 字")
+    if not heavy:
+        errors.append("缺少正文至少 2500 个汉字的分析或深挖重稿")
+    for row in rows:
+        errors.extend(f"{row['id']}：{error}" for error in row["errors"])
+    pending = [row["id"] for row in rows if not row["ok"]]
+    if total < 18000:
+        candidates = sorted((row for row in rows if row["ok"] and row["target"] > row["body_chars"]),
+                            key=lambda row: row["target"] - row["body_chars"], reverse=True)
+        pending.extend(row["id"] for row in candidates)
+    return {"ok": not errors, "errors": errors, "body_chars": total, "heavy_ids": heavy,
+            "items": rows, "pending_ids": pending,
+            "actions": [{"id": sid, "action": _advice(stories[sid])} for sid in pending],
+            "action": ("按 pending_ids 先补抓原件并更新证据表，再定向返工；若材料不足，"
+                       "从对应采访线 feed 的窗口内候选核实新选题并替换，重新预算。不可凑字或编造。" if errors else "")}
 
 
 def _atomic_text(path: Path, text: str) -> None:
@@ -298,7 +384,7 @@ def copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -
 
 
 def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -> dict:
-    """Process selected evidence, preserving accepted drafts and deferred failures."""
+    """Write at most one draft per call; resume using evidence-scoped state."""
     try:
         stories = edition.load_evidence(root, stamp)
     except (ValueError, OSError) as exc:
@@ -309,54 +395,109 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
     selected = [st for sid, st in stories.items() if not want or sid in want]
     if not selected:
         return {"ok": False, "error": "没有已选稿件"}
+    if force and len(selected) != 1:
+        return {"ok": False, "error": "force 重写须明确指定单个稿件 ID", "continue": False}
     if len(stories) > MAX_SLOTS:
         return {"ok": False, "error": f"选稿超过 {MAX_SLOTS} 篇"}
+    plan = _plan_quality(stories)
+    if not want and not plan["ok"]:
+        return {"ok": False, "date": stamp, "error": "；".join(plan["errors"]), "plan": plan,
+                "pending_ids": [st["id"] for st in selected], "action": plan["action"], "continue": False}
     folder = root / "desk" / "稿件" / stamp
     failure_dir = folder / ".copy-failures"
-    done, failures = [], []
-    pending = []
-    for index, st in enumerate(selected):
+
+    def record(path: Path, digest: str) -> dict:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) and data.get("evidence_digest") == digest else {}
+
+    def jobs(packed: dict) -> tuple[list, list]:
+        quality = packed["quality"]
+        rows = {row["id"]: row for row in quality["items"]}
+        initial, deferred, expansion = [], [], []
+        for st in selected:
+            sid = st["id"]
+            row = rows[sid]
+            digest = edition.story_digest(st)
+            failed = record(failure_dir / f"{sid}.json", digest)
+            attempts = failed.get("attempts", 1) if failed.get("error") else 0
+            if not isinstance(attempts, int) or attempts < 0:
+                attempts = 1
+            if force or not row["ok"]:
+                if not force and attempts >= 2:
+                    deferred.append({"ok": False, "id": sid, "error": failed["error"],
+                                     "attempts": attempts, "deferred": True, "action": _advice(st)})
+                else:
+                    initial.append((st, "draft", row, attempts))
+                continue
+            volume = record(failure_dir / f"{sid}.volume.json", digest)
+            if quality["body_chars"] < 18000 and row["target"] > row["body_chars"]:
+                if not volume:
+                    expansion.append((st, "volume", row, 0))
+                else:
+                    deferred.append({"ok": False, "id": sid, "error": "本证据下扩稿已尝试，仍需补料或换题",
+                                     "deferred": True, "action": _advice(st)})
+        # Give independent untouched stories a turn before retrying one failed story.
+        initial.sort(key=lambda job: job[3])
+        expansion.sort(key=lambda job: job[2]["target"] - job[2]["body_chars"], reverse=True)
+        return initial + expansion, deferred
+
+    packed = pack(root, stamp)
+    available, deferred = jobs(packed)
+    done = []
+    failure = None
+    service_failed = False
+    if available:
+        st, mode, row, attempts = available[0]
         sid = st["id"]
         digest = edition.story_digest(st)
-        path = folder / f"{sid}.md"
-        failure_path = failure_dir / f"{sid}.json"
-        if path.is_file() and not force and not want:
-            meta, body = parse_front(path.read_text(encoding="utf-8"))
-            if meta.get("evidence_digest") == digest and meta.get("kind") == st["kind"] and body.strip():
-                done.append({"ok": True, "id": sid, "path": str(path.relative_to(root)).replace("\\", "/"),
-                             "kind": meta["kind"], "chars": count_chars(body), "skipped": True})
-                failure_path.unlink(missing_ok=True)
-                continue
-        if not want and not force and failure_path.is_file():
-            try:
-                previous = json.loads(failure_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                previous = {}
-            if previous.get("evidence_digest") == digest and previous.get("error"):
-                one = {"ok": False, "id": sid, "error": previous["error"], "deferred": True}
-                done.append(one)
-                failures.append(one)
-                pending.append(sid)
-                continue
-        one = _write_copy(root, stamp, sid, st["title"], st["line"], st["kind"], st.get("source") or "")
-        done.append(one)
-        if one.get("ok"):
-            failure_path.unlink(missing_ok=True)
-            continue
-        one.setdefault("id", sid)
-        failures.append(one)
-        pending.append(sid)
-        if _service_failure(one):
-            pending.extend(item["id"] for item in selected[index + 1:])
-            break
-        _atomic_text(failure_path, json.dumps({"evidence_digest": digest,
-                     "error": one.get("error") or "copy failed"}, ensure_ascii=False))
-    packed = pack(root, stamp)
-    result = {"ok": not failures, "date": stamp, "n": len(done), "items": done,
-              "total_chars": packed.get("total_chars") or 0, "pack": packed.get("path")}
+        one = _write_copy(root, stamp, sid, st["title"], st["line"], st["kind"], st.get("source") or "",
+                          minimum_chars=row["body_chars"] + 1 if mode == "volume" else 0,
+                          recovery=bool(attempts) or mode == "volume")
+        done.append({**one, "volume_rework": mode == "volume"})
+        if not one.get("ok"):
+            one.setdefault("id", sid)
+            one.setdefault("action", _advice(st))
+            service_failed = _service_failure(one)
+            if not service_failed:
+                if mode == "volume":
+                    _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
+                                 "result": "needs_evidence"}, ensure_ascii=False))
+                else:
+                    _atomic_text(failure_dir / f"{sid}.json", json.dumps({"evidence_digest": digest,
+                                 "attempts": attempts + 1, "error": one.get("error") or "copy failed"}, ensure_ascii=False))
+            failure = one
+        elif mode == "volume":
+            _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
+                         "result": "improved"}, ensure_ascii=False))
+        else:
+            (failure_dir / f"{sid}.json").unlink(missing_ok=True)
+        packed = pack(root, stamp)
+    quality = packed["quality"]
+    # Do not automatically repeat force: it deliberately disregards prior work.
+    if force:
+        remaining, deferred = [], []
+    else:
+        remaining, deferred = jobs(packed)
+    can_continue = bool(remaining) and not service_failed
+    pending = list(dict.fromkeys([job[0]["id"] for job in remaining] + [row["id"] for row in deferred]))
+    failures = ([failure] if failure else []) + [row for row in deferred if not failure or row["id"] != failure.get("id")]
+    ok = not failures and not remaining and (bool(want) or quality["ok"])
+    result = {"ok": ok, "date": stamp, "n": len(done), "items": done,
+              "total_chars": quality["body_chars"], "pack": packed.get("path"), "plan": plan,
+              "quality": quality, "pending_ids": pending, "continue": can_continue}
+    if can_continue:
+        result["next"] = (f'copy_lineup(date="{stamp}", from_materials=true' +
+                          (f', ids="{ids}"' if want else '') + ')')
     if failures:
-        result.update(id=failures[0]["id"], error=failures[0].get("error") or "copy failed",
-                      done=done, failures=failures, pending_ids=pending)
+        result.update(id=failures[0]["id"], error=failures[0].get("error") or "copy failed", failures=failures)
+    elif not ok:
+        result["error"] = "稿件待续写" if can_continue else "；".join(quality["errors"])
+    if not ok:
+        result["action"] = ("按 next 续写，每次最多生成一篇；不得并发调用。" if can_continue
+                            else quality["action"] or (failure or {}).get("action", "检查服务状态后再试。"))
     return result
 
 

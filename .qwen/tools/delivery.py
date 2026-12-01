@@ -146,7 +146,8 @@ def deliver(root: Path, stamp: str, fingerprint: str) -> dict:
     checked = publish.final_status(root, stamp)
     if not checked.get('ok'):
         raise ValueError(checked.get('error') or '缺少同版终审')
-    verified, files, _, _ = publish._reviewed_candidate(root, stamp, check_inputs=True)
+    verified, files, _, _ = publish._reviewed_candidate(
+        root, stamp, check_inputs=True, legacy=checked.get("legacy_published") is True)
     if fingerprint != verified:
         raise ValueError("交付指纹与当前校样不符")
     archive = stamp + ".html"

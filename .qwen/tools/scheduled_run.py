@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -22,8 +23,7 @@ import delivery
 
 ROOT = Path(__file__).resolve().parents[2]
 CHINA_TIME = timezone(timedelta(hours=8))
-RETRY_DELAY = 600
-REQUIRED_TOOLS = {"plan", "writer_status", "select", "copy_lineup", "compose", "prepare", "review"}
+REQUIRED_TOOLS = {"plan", "writer_status", "select", "copy_lineup", "pack", "put", "compose", "prepare", "review", "review_inputs"}
 TRANSIENT_TYPE = {"NetworkError", "APIConnectionError", "APIConnectionTimeoutError", "ServiceUnavailableError", "RateLimitError"}
 TRANSIENT_CODES = {"ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"}
 
@@ -84,13 +84,42 @@ def edition_lock(stamp: str):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _editor_events(pipe, log) -> None:
+    # Tool results can contain entire screenshots. Keep diagnostics without a
+    # second copy of those images, article text, or source documents on disk.
+    limit = 65536
+    while line := pipe.readline(limit):
+        if not line.endswith(b"\n") and len(line) == limit:
+            while line and not line.endswith(b"\n"):
+                line = pipe.readline(limit)
+            continue
+        try:
+            event = json.loads(line)
+        except (UnicodeError, ValueError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "result" or isinstance(event.get("error"), dict):
+            summary = {key: event[key] for key in ("type", "subtype", "is_error", "num_turns") if key in event}
+            error = event.get("error")
+            if isinstance(error, dict):
+                summary["error"] = {key: error[key] for key in ("type", "code", "status") if key in error}
+            log.write(json.dumps(summary).encode("ascii") + b"\n")
+            log.flush()
+
+
 def command(argv: list[str], journal: Journal, name: str, timeout: float,
-            progress: Callable[[], None] | None = None) -> tuple[int, Path, Path]:
+            progress: Callable[[], None] | None = None, *, editor_stream: bool = False) -> tuple[int, Path, Path]:
     stdout = journal.path / f"{name}.stdout.log"
     stderr = journal.path / f"{name}.stderr.log"
     with stdout.open("wb") as out, stderr.open("wb") as err:
         child = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL,
-                                 stdout=out, stderr=err, creationflags=subprocess.CREATE_NO_WINDOW)
+                                 stdout=subprocess.PIPE if editor_stream else out, stderr=err,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        reader = None
+        if editor_stream:
+            reader = threading.Thread(target=_editor_events, args=(child.stdout, out), daemon=True)
+            reader.start()
         try:
             deadline = time.monotonic() + timeout
             while True:
@@ -111,6 +140,10 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
                     child.kill()
                 child.wait(timeout=10)
             raise
+        finally:
+            if reader:
+                reader.join()
+                child.stdout.close()
     return child.returncode, stdout, stderr
 
 
@@ -133,6 +166,15 @@ def last_record(path: Path) -> dict:
                 continue
             if isinstance(value, dict):
                 return value
+        # A full desk review can be a single line larger than the diagnostic tail.
+        if offset and path.stat().st_size <= 8 * 1024 * 1024:
+            stream.seek(0)
+            try:
+                value = json.load(stream)
+                if isinstance(value, dict):
+                    return value
+            except (ValueError, UnicodeError):
+                pass
     return {}
 
 
@@ -200,9 +242,12 @@ def collect(journal: Journal, stamp: str, attempt: int, deadline: float) -> dict
     return {"outcome": "no_items", "message": "本次没有新增资料", **summary}
 
 
-def preflight(args, journal: Journal, attempt: int) -> None:
+def preflight(args, journal: Journal, attempt: int, *, needs_writer: bool = True) -> None:
     journal.record("runtime", attempt=attempt)
-    for path in (args.node, args.qwen_cli, args.writer_config):
+    paths = [args.node, args.qwen_cli]
+    if needs_writer:
+        paths.append(args.writer_config)
+    for path in paths:
         if not path or not Path(path).is_file():
             raise FailedRun("缺少 Node、Qwen CLI 或写稿配置文件")
     code, _, _ = command([args.node, args.qwen_cli, "--version"], journal, f"qwen-version-{attempt}", 25)
@@ -210,6 +255,8 @@ def preflight(args, journal: Journal, attempt: int) -> None:
         raise FailedRun("Qwen CLI 启动失败", process_exit=code)
     journal.record("mcp")
     mcp_check(journal, attempt)
+    if not needs_writer:
+        return
     journal.record("writer")
     probe = "import api,json; print(json.dumps(api.preflight(), ensure_ascii=False))"
     code, out, _ = command([sys.executable, "-B", "-c", "import sys; sys.path.insert(0,'.qwen/tools'); " + probe],
@@ -247,7 +294,11 @@ def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: fl
         result = last_record(out)
         if code or result.get("ok") is not True:
             problems = [result.get("error"), *result.get("errors", []), *result.get("issue", {}).get("errors", [])]
-            return "、".join(str(problem) for problem in problems if problem) or f"{stage} 未完成，见 {out.name}"
+            details = [str(problem) for problem in problems if problem]
+            if not details:
+                return f"{stage} 未返回有效结果，回查该环节最近一次输出"
+            shown = "；".join(details[:12])[:1800]
+            return f"{stage} 有 {len(details)} 项未通过：{shown}。回查该环节最近一次完整输出。"
     return ""
 
 
@@ -261,9 +312,10 @@ def record_desk_progress(journal: Journal, stamp: str) -> None:
         "layout": (desk / "版式" / f"{stamp}.json").is_file(),
         "images": sum(1 for p in (ROOT / "img" / stamp).glob("*") if p.is_file()),
         "proofs": sum(1 for p in proof.glob("*.png") if p.is_file()),
+        "receipts": [name for name in ("核稿", "核图", "终审") if (proof / (name + ".json")).is_file()],
     }
     if saved != journal.data.get("saved"):
-        journal.record("candidate", saved=saved)
+        journal.record(journal.data["stage"], saved=saved)
 
 
 def editorial_inputs(stamp: str) -> dict[str, str]:
@@ -271,7 +323,8 @@ def editorial_inputs(stamp: str) -> dict[str, str]:
     desk = ROOT / "desk"
     paths = [desk / "证据" / f"{stamp}.json", desk / "版式" / f"{stamp}.json",
              desk / "版式" / f"{stamp}.css"]
-    for folder, pattern in ((desk / "稿件" / stamp, "**/*"),
+    paths.extend(desk / "版面" / stamp / (name + ".json") for name in ("核稿", "核图", "终审"))
+    for folder, pattern in ((desk / "稿件" / stamp, "*.md"),
                             (desk / "素材" / stamp, "**/*.md"),
                             (ROOT / "img" / stamp, "**/*")):
         paths.extend(folder.glob(pattern))
@@ -279,78 +332,143 @@ def editorial_inputs(stamp: str) -> dict[str, str]:
             for path in paths if path.is_file()}
 
 
-def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
-    existing = publish.final_status(ROOT, stamp)
-    if existing.get("ok"):
-        return {"outcome": "reused", "fingerprint": existing["fingerprint"], "index": existing["index"]}
-    blocker = ""
-    layout = ROOT / "desk" / "版式" / f"{stamp}.json"
-    if layout.is_file():
-        blocker = finish_saved_layout(journal, stamp, attempt, deadline)
-        if not blocker:
-            result = publish.final_status(ROOT, stamp)
-            if result.get("ok"):
-                return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
-            blocker = result["error"]
-        journal.record("editor_needed", editorial_blocker=blocker)
-    preflight(args, journal, attempt)
-    brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
-    prompt = f"刊头日期：{stamp}\n\n{brief}\n\n必须交给独立 layout-check 工位逐版检查实际桌面和手机候选，核对核稿、核图及量尺回执后通过 put(kind=终审) 保存当前指纹的终审记录；无法核实时记录具体阻碍及替代动作，不得代填通过。"
-    pending = pending_path(stamp, "candidate")
+def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float) -> tuple[dict, str, str]:
+    """Use the first failing production check to route the next editorial turn."""
+    result = publish.final_status(ROOT, stamp)
+    if result.get("ok"):
+        return result, "delivery", ""
+    if not (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
+        return {}, "select", "从本期已归档资料选题、核实原件，保存入选证据表。"
+    import copywrite
     try:
-        previous = json.loads(pending.read_text(encoding="utf-8"))
-        prompt += (f"\n上次在 {previous.get('stage', '未知环节')} 遇阻：{str(previous.get('reason', ''))[:500]}。"
-                   f"恢复动作：{previous.get('resume_action', '核验已保存成果后继续')}。请处理原因并验证，不要原样重复失败操作。")
-    except (OSError, ValueError, TypeError):
-        pass
-    if blocker:
-        prompt += f"\n本期已有版式。编辑台发现以下待修项，请从对应稿件或版位继续：{blocker}"
-    before = editorial_inputs(stamp)
-    for turn in (1, 2):
-        remaining = int(deadline - time.monotonic())
-        if remaining < 60:
-            raise FailedRun("本次运行时间已用尽")
-        # Leave time for one feedback turn and machine verification under the same deadline.
-        budget = max(60, remaining * 3 // 4) if turn == 1 and remaining >= 120 else remaining
-        journal.record("candidate" if turn == 1 else "candidate_feedback", feedback_turn=turn)
-        record_desk_progress(journal, stamp)
-        name = f"qwen-{attempt}" + ("-feedback" if turn == 2 else "")
-        code, out, err = command([args.node, args.qwen_cli, "-p", prompt, "--approval-mode", "auto-edit",
-                                  "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "json"],
-                                 journal, name, remaining,
-                                 progress=lambda: record_desk_progress(journal, stamp))
-        record_desk_progress(journal, stamp)
-        journal.record("candidate_review", process_exit=code, feedback_turn=turn)
+        packed = copywrite.pack(ROOT, stamp)
+    except (OSError, ValueError) as exc:
+        return {}, "select", f"本期证据或稿件无法读取：{exc}。核对已存原件并修正对应记录后复验。"
+    quality = packed.get("quality", {})
+    if quality.get("ok") is not True:
+        summary = {key: quality.get(key) for key in ("errors", "pending_ids", "action")}
+        return {}, "copy", "按 pack 的缺口仅处理对应稿件，补证或换题后复验。\n" + json.dumps(summary, ensure_ascii=False)
+    if not (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
+        return {}, "makeup", "将已达标稿件与已核来源的图片交 makeup，按实测正文规划各版并保存版式。"
+    try:
+        context = publish.receipt_context(ROOT, stamp)
+    except (OSError, ValueError, TypeError, KeyError):
+        blocker = finish_saved_layout(journal, stamp, attempt, deadline)
+        if blocker:
+            return {}, "review", blocker
         result = publish.final_status(ROOT, stamp)
-        if not result.get("ok") and layout.is_file():
-            blocker = finish_saved_layout(journal, stamp, attempt, deadline)
-            result = {"error": blocker} if blocker else publish.final_status(ROOT, stamp)
+        if result.get("ok"):
+            return result, "delivery", ""
+        context = publish.receipt_context(ROOT, stamp)
+    fingerprint, stories, _, figures = context
+    folder = ROOT / "desk" / "版面" / stamp
+    repairs = {}
+    for kind, ids in (("核稿", stories), ("核图", figures)):
+        try:
+            record = json.loads((folder / (kind + ".json")).read_text(encoding="utf-8-sig"))
+            publish.validate_receipt(record, stamp, fingerprint, kind, ids, require_pass=True, root=ROOT)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            repairs[kind] = str(exc)
+    if not repairs:
+        repairs["终审"] = str(result.get("error") or "逐版核对后签发")
+    for kind in repairs:
+        path = ROOT / "schedule" / stamp / f"{kind}-feedback.json"
+        try:
+            rejected = json.loads(path.read_text(encoding="utf-8"))
+            if rejected.get("fingerprint") == fingerprint and rejected.get("error"):
+                repairs[kind] = str(rejected["error"])
+        except (OSError, ValueError, TypeError):
+            pass
+    return {}, "signoff", "由相应独立工位打开本版原件或校样并逐项复验：" + json.dumps(repairs, ensure_ascii=False)
+
+
+def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline: float) -> tuple[dict, str, str]:
+    """Drain the writer's persisted one-story queue before asking for editorial decisions."""
+    step = 0
+    while deadline - time.monotonic() >= 70:
+        step += 1
+        journal.record("copy", copy_step=step)
+        _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy", "--date", stamp, "--materials"],
+                            journal, f"copy-{attempt}-{turn}-{step}", deadline - time.monotonic(),
+                            progress=lambda: record_desk_progress(journal, stamp))
+        result = last_record(out)
+        quality = result.get("quality", {})
+        journal.record("copy", body_chars=quality.get("body_chars"), pending_ids=result.get("pending_ids", []))
+        if result.get("code") == "copy_in_progress":
+            raise FailedRun(result["error"], retryable=True)
+        if result.get("continue") is True:
+            continue
+        if quality.get("ok"):
+            return candidate_check(journal, stamp, attempt, deadline)
+        summary = {key: result[key] for key in ("error", "action", "pending_ids") if key in result}
+        return {}, "copy_repair", ("查本期 pack 与最近的 copy 回执，按 ID 补证、换题或修复写稿服务；"
+                                   "完成输入修正后继续普通写稿批次。" + json.dumps(summary, ensure_ascii=False))
+    raise FailedRun("本轮写稿时间已用尽，下次从已保存的稿件和证据继续")
+
+
+def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
+    result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+    if result.get("ok"):
+        return {"outcome": "reused", "fingerprint": result["fingerprint"], "index": result["index"]}
+    # A writer outage has a separate recovery path. It cannot invalidate
+    # selection, image work or a review of drafts already on disk.
+    preflight(args, journal, attempt, needs_writer=False)
+    if stage == "copy":
+        result, stage, reason = advance_copy(journal, stamp, attempt, 0, deadline)
         if result.get("ok"):
             return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
-        reason = result.get("error") or "未生成可核验的候选"
-        # A CLI-reported error is not an editorial request, even if its process exited zero.
-        cli_error = last_record(out).get("error") or last_record(err).get("error")
-        after = editorial_inputs(stamp)
-        if (turn == 1 and not journal.data.get("feedback_used") and not code and not cli_error
-                and any(not name.startswith("img/") for name in after) and after != before
-                and deadline - time.monotonic() >= 60):
-            missing = []
-            if not (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
-                missing.append("证据")
-            if not any((ROOT / "desk" / "稿件" / stamp).glob("*.md")):
-                missing.append("稿件")
-            if not layout.is_file():
-                missing.append("版式")
-            details = f"机器验收未通过：{reason}"
-            if missing:
-                details += "；缺少输入：" + "、".join(missing)
-            journal.record("editor_needed", editorial_blocker=details, feedback_turn=2, feedback_used=True)
-            prompt = (f"刊头日期：{stamp}\n\n{brief}\n\n已有中间成果，请继续完成本期。"
-                      f"{details}。请针对这些问题补齐或修正，然后重新准备和检查候选，并交独立 layout-check 工位检查及保存当前指纹终审。")
-            continue
-        failure = f"候选校验未通过：{reason}" if not code else f"Qwen 退出且无可用候选：{reason}"
-        raise FailedRun(failure, retryable=bool(code and transient_qwen_exit(out, err)), process_exit=code)
-    raise FailedRun("候选校验未通过")
+    brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
+    pending = pending_path(stamp, "candidate")
+    previous_action = ""
+    if pending.is_file():
+        try:
+            previous = json.loads(pending.read_text(encoding="utf-8"))
+            previous_action = str(previous.get("reason", ""))[:700]
+        except (OSError, ValueError, TypeError):
+            pass
+    # A changed draft, image or receipt can open another specific repair in the
+    # same wake. An unchanged blocker gets one alternate route, then a checkpoint.
+    attempts_by_state = {}
+    turn = 0
+    while deadline - time.monotonic() >= 70:
+        turn += 1
+        inputs = tuple(sorted(editorial_inputs(stamp).items()))
+        state = (stage, reason, inputs)
+        prior = attempts_by_state.get(state, 0)
+        if prior >= 2:
+            raise FailedRun(f"{stage} 两条处理路径均未解决同一问题：{reason}")
+        alternate = prior == 1
+        attempts_by_state[state] = prior + 1
+        action = ("上一次同一问题未取得进展，改用处理策略中的替代路径。换已核来源、图片或同线选题；"
+                  "若是回执退回，由相应独立工位打开原件或指定校样，补实证后复核。" if alternate else "")
+        prompt = (f"刊头日期：{stamp}\n当前环节：{stage}\n本轮待办：{reason}\n{action}\n"
+                  f"接续当前刊期已落盘成果。{brief}")
+        if turn == 1 and previous_action:
+            prompt += f"\n上次未完成的原因：{previous_action}"
+        remaining = int(deadline - time.monotonic())
+        budget = max(45, min(45 * 60, remaining - 20))
+        journal.record("candidate" if turn == 1 else "candidate_feedback", feedback_turn=turn,
+                       work_stage=stage, editorial_blocker=reason, alternate_route=alternate)
+        record_desk_progress(journal, stamp)
+        # Use the tested visual model in the coordinator and its independent
+        # stations so child requests inherit a supported output-token limit.
+        code, out, err = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash",
+                                  "-p", prompt, "--approval-mode", "auto-edit",
+                                  "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "stream-json"],
+                                 journal, f"qwen-{attempt}-{turn}", remaining,
+                                 progress=lambda: record_desk_progress(journal, stamp), editor_stream=True)
+        record_desk_progress(journal, stamp)
+        journal.record("candidate_review", process_exit=code, feedback_turn=turn)
+        result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+        if stage == "copy":
+            result, stage, reason = advance_copy(journal, stamp, attempt, turn, deadline)
+        if result.get("ok"):
+            return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+        if transient_qwen_exit(out, err):
+            raise FailedRun(f"采编服务暂不可用，已保存 {stage} 待办：{reason}", retryable=True, process_exit=code)
+        if alternate and state == (stage, reason, tuple(sorted(editorial_inputs(stamp).items()))):
+            raise FailedRun(f"{stage} 替代路径仍受阻：{reason}", process_exit=code)
+    raise FailedRun(f"本轮时间已用尽，从 {stage} 继续：{reason}")
 
 
 def pending_path(stamp: str, mode: str) -> Path:
@@ -464,29 +582,34 @@ def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
 
 
 def deliver_last_reviewed(stamp: str, deadline: float) -> None:
-    """Try at most one latest prior finished issue, without presenting it as this issue."""
-    if time.monotonic() + 180 >= deadline:
-        return
-    proofs = [p for p in (ROOT / 'desk' / '版面').glob('*/终审.json') if p.parent.name < stamp]
-    if not proofs:
-        return
-    proof = max(proofs, key=lambda p: p.parent.name)
-    previous = proof.parent.name
-    journal = Journal(previous, 'delivery_fallback')
-    try:
-        with edition_lock(previous):
-            result = publish.final_status(ROOT, previous)
-            if not result.get('ok'):
-                raise FailedRun('最近终审已失效：' + result.get('error', '无法核验'))
-            journal.record('delivery')
-            result = delivery.deliver(ROOT, previous, result['fingerprint'])
-            if result.get('outcome') != 'delivered':
-                raise FailedRun('历史成品补投未完成')
-            pending_path(previous, 'candidate').unlink(missing_ok=True)
-            journal.record('complete', 'succeeded', exit_code=0, **result)
-    except Exception as exc:
-        journal.record('delivery', 'deferred', exit_code=0, error=str(exc), resume='按原周期恢复')
-    print(json.dumps({**journal.data, 'log': str(journal.path)}, ensure_ascii=True))
+    """Walk back to the newest verifiable issue. Never label it as this edition."""
+    proofs = sorted((ROOT / "desk" / "版面").glob("*/终审.json"),
+                    key=lambda path: path.parent.name, reverse=True)
+    for proof in proofs:
+        previous = proof.parent.name
+        if previous >= stamp:
+            continue
+        if time.monotonic() + 180 >= deadline:
+            return
+        journal = Journal(previous, "delivery_fallback")
+        try:
+            with edition_lock(previous):
+                result = publish.final_status(ROOT, previous)
+                if not result.get("ok"):
+                    raise FailedRun(result.get("error") or "终审已失效")
+                journal.record("delivery")
+                result = delivery.deliver(ROOT, previous, result["fingerprint"])
+                if result.get("outcome") != "delivered":
+                    raise OSError("历史成品补投未完成")
+                pending_path(previous, "candidate").unlink(missing_ok=True)
+                journal.record("complete", "succeeded", exit_code=0, **result)
+        except FailedRun as exc:
+            journal.record("review", "deferred", exit_code=0, error=str(exc), resume="继续回查较早的有效成品")
+        except (OSError, ValueError) as exc:
+            journal.record("delivery", "deferred", exit_code=0, error=str(exc), resume="下次从该成品补投")
+        print(json.dumps({**journal.data, "log": str(journal.path)}, ensure_ascii=True))
+        if journal.data["stage"] != "review":
+            return
 
 
 def main() -> int:

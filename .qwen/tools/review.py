@@ -88,9 +88,23 @@ def split_pages(html: str, html_path: Path, page_w: int, paper: str) -> list[tup
     return pages
 
 
+def run_edge(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Retry a timed-out browser once with a fresh profile; keep all checks unchanged."""
+    try:
+        return subprocess.run(args, **kwargs)
+    except subprocess.TimeoutExpired:
+        profile = next((arg for arg in args if arg.startswith('--user-data-dir=')), None)
+        if not profile:
+            raise
+        parent = Path(profile.split('=', 1)[1]).parent
+        with tempfile.TemporaryDirectory(prefix='edge-retry-', dir=parent) as retry:
+            retry_args = [f'--user-data-dir={retry}' if arg == profile else arg for arg in args]
+            return subprocess.run(retry_args, **kwargs)
+
+
 def screenshot(edge: Path, src_html: Path, out_png: Path, page_w: int, scale: int) -> None:
     uri = src_html.resolve().as_uri()
-    result = subprocess.run(
+    result = run_edge(
         [
             str(edge),
             "--headless=new",
@@ -112,6 +126,101 @@ def screenshot(edge: Path, src_html: Path, out_png: Path, page_w: int, scale: in
     )
     if result.returncode != 0:
         raise RuntimeError(f"screenshot failed: {result.stderr.decode(errors='replace')[-500:]}")
+
+
+# Shared by the desktop page and the real 320 CSS-pixel issue viewport.
+TEXT_CHECK = r"""
+function checkText(page, errors, view) {
+  const doc = page.ownerDocument, w = doc.defaultView, entries = [], reported = new Set();
+  const label = e => {
+    const article = e.closest('article');
+    const owner = article || e.closest('[id]') || e;
+    const id = owner.id ? '#' + owner.id : '';
+    const title = article && article.querySelector('h1,h2,h3,h4');
+    const path = []; let node = e;
+    while (node && node !== owner && path.length < 4) {
+      let name = node.tagName.toLowerCase();
+      if (node.id) { path.unshift(name + '#' + node.id); break; }
+      const peers = node.parentElement ? Array.from(node.parentElement.children).filter(x => x.tagName === node.tagName) : [];
+      if (peers.length > 1) name += ':nth-of-type(' + (peers.indexOf(node) + 1) + ')';
+      path.unshift(name); node = node.parentElement;
+    }
+    return (owner.tagName.toLowerCase() + id + (title ? '「' + title.textContent.trim().slice(0, 35) + '」' : '') + (path.length ? ' ' + path.join(' > ') : ''));
+  };
+  const report = (kind, e, detail) => {
+    const value = '[' + view + kind + '] ' + label(e) + (detail ? ' ' + detail : '');
+    if (!reported.has(value)) { reported.add(value); errors.push(value); }
+  };
+  const walker = doc.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const n = walker.currentNode, e = n.parentElement;
+    if (!e || !n.textContent.trim() || e.closest('script,style,noscript,template')) continue;
+    let hidden = '', clip = [];
+    const textStyle = w.getComputedStyle(e);
+    const ink = textStyle.webkitTextFillColor || textStyle.color;
+    if (/^rgba\([^)]*,\s*0(?:\.0+)?\s*\)$/.test(ink) || parseFloat(textStyle.fontSize) === 0)
+      hidden = '文字颜色或字号不可见';
+    for (let a = e; a; a = a.parentElement) {
+      const s = w.getComputedStyle(a);
+      if (s.display === 'none' || s.visibility !== 'visible' || Number(s.opacity) <= 0) hidden = '祖先或自身不可见';
+      if (['hidden','clip','scroll','auto'].includes(s.overflowX) || ['hidden','clip','scroll','auto'].includes(s.overflowY))
+        clip.push([a.getBoundingClientRect(), s.overflowX, s.overflowY, a]);
+      if (a === page) break;
+    }
+    const range = doc.createRange(); range.selectNodeContents(n);
+    const rects = Array.from(range.getClientRects()).filter(r => r.width > 0.5 && r.height > 0.5);
+    if (hidden || !rects.length) {
+      if (e.closest('article')) report('文字不可见', e, hidden || '无文字布局');
+      continue;
+    }
+    let sampledNode = false;
+    for (const r of rects) {
+      const sx=w.scrollX, sy=w.scrollY;
+      let left=r.left+sx, right=r.right+sx, top=r.top+sy, bottom=r.bottom+sy;
+      for (const [c, x, y, a] of clip) {
+        // A deliberately horizontally scrolling table is checked in its initial visible region.
+        if (['hidden','clip','scroll','auto'].includes(x)) { left=Math.max(left,c.left+sx); right=Math.min(right,c.right+sx); }
+        if (['hidden','clip','scroll','auto'].includes(y)) { top=Math.max(top,c.top+sy); bottom=Math.min(bottom,c.bottom+sy); }
+      }
+      if (right-left < 1 || bottom-top < 1) {
+        if (!e.closest('.table-scroll')) report('文字不可见', e, '被容器裁切');
+        continue;
+      }
+      entries.push({e, n, r, left, right, top, bottom});
+      // Sample the first visible line of each text node; avoid repeated scrolling within the viewport.
+      if (sampledNode) continue;
+      sampledNode = true;
+      if (top < w.scrollY || bottom > w.scrollY + w.innerHeight)
+        w.scrollTo(0, Math.max(0, top - w.innerHeight / 2));
+      const y=(top+bottom)/2-w.scrollY;
+      let covered=0, sampled=0;
+      for (const fraction of [0.2, 0.5, 0.8]) {
+        const x=left+(right-left)*fraction-w.scrollX;
+        if (x < 0 || x >= w.innerWidth || y < 0 || y >= w.innerHeight) continue;
+        sampled++;
+        const stack=doc.elementsFromPoint(x,y); let blocked=false;
+        for (const el of stack) {
+          if (el === e || el.contains(e) || e.contains(el)) break;
+          const st=w.getComputedStyle(el), bg=st.backgroundColor;
+          const alpha=bg.match(/rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\)/);
+          if (Number(st.opacity)>0 && st.visibility==='visible' && (el.tagName==='IMG' || el.tagName==='VIDEO' || (bg !== 'transparent' && (!alpha || Number(alpha[1]) >= 0.95)))) { blocked=true; break; }
+        }
+        if (blocked) covered++;
+      }
+      if (sampled && covered === sampled) report('文字被遮挡', e, '文字行采样点均被覆盖');
+    }
+  }
+  // Compare line fragments, not container boxes: columns and normal inline spans remain independent.
+  entries.sort((a,b) => a.top-b.top);
+  for (let i=0; i<entries.length; i++) for (let j=i+1; j<entries.length && entries[j].top < entries[i].bottom; j++) {
+    const a=entries[i], b=entries[j];
+    if (a.n === b.n || a.e === b.e || a.e.contains(b.e) || b.e.contains(a.e)) continue;
+    const iw=Math.min(a.right,b.right)-Math.max(a.left,b.left), ih=Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top);
+    if (iw > 4 && ih > 2 && iw >= 0.75*Math.min(a.right-a.left,b.right-b.left) && ih >= 0.75*Math.min(a.bottom-a.top,b.bottom-b.top))
+      report('文字重叠', a.e, '与 ' + label(b.e) + ' 重叠');
+  }
+}
+"""
 
 
 def inspect_page(edge: Path, src_html: Path, page_w: int, scale: int, inner: bool) -> tuple[list[str], list[dict]]:
@@ -198,9 +307,11 @@ addEventListener('load', () => {
   document.body.setAttribute('data-review-errors', JSON.stringify(errors));
 });
 </script>""".replace('INNER', 'true' if inner else 'false')
+    script = script.replace("  document.body.setAttribute('data-review-columns'", "  checkText(page, errors, '桌面');\n  document.body.setAttribute('data-review-columns'")
+    script = script.replace('<script>', '<script>' + TEXT_CHECK, 1)
     source = src_html.read_text(encoding="utf-8").replace('</body>', script + '</body>')
     src_html.write_text(source, encoding="utf-8")
-    result = subprocess.run(
+    result = run_edge(
         [str(edge), '--headless=new', '--disable-gpu', '--hide-scrollbars',
          '--no-first-run', '--disable-extensions', '--allow-file-access-from-files',
          f'--user-data-dir={src_html.parent / "edge-profile"}',
@@ -226,6 +337,7 @@ def inspect_mobile(edge: Path, html_path: Path, tmp_path: Path) -> dict:
     uri = html_lib.escape(html_path.resolve().as_uri(), quote=True)
     wrapper.write_text(r'''<!doctype html><iframe id="issue" width="320" height="800" src="URI"></iframe>
 <script>
+TEXT_CHECK_PLACEHOLDER
 const frame = document.getElementById('issue');
 frame.onload = () => {
   const d = frame.contentDocument, w = frame.contentWindow, result = {};
@@ -255,13 +367,14 @@ frame.onload = () => {
         break;
       }
     }
+    checkText(page, errors, '手机');
     result[id] = errors;
   }
   if (w.innerWidth !== 320 || !pages.length) result._error = '320px 手机检查未完成';
   document.body.setAttribute('data-mobile-review', JSON.stringify(result));
 };
-</script>'''.replace('URI', uri), encoding='utf-8')
-    result = subprocess.run(
+</script>'''.replace('URI', uri).replace('TEXT_CHECK_PLACEHOLDER', TEXT_CHECK), encoding='utf-8')
+    result = run_edge(
         [str(edge), '--headless=new', '--disable-gpu', '--no-first-run', '--disable-extensions',
          '--allow-file-access-from-files', f'--user-data-dir={tmp_path / "edge-profile"}',
          '--virtual-time-budget=20000', '--dump-dom', wrapper.resolve().as_uri()],
@@ -300,7 +413,7 @@ const f=document.getElementById('issue'); f.onload=()=>{
             f'--user-data-dir={tmp_path / "edge-profile"}', '--force-device-scale-factor=1',
             '--virtual-time-budget=20000', '--window-size=500,1100']
     write(0)
-    result = subprocess.run(base + ['--dump-dom', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
+    result = run_edge(base + ['--dump-dom', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
     match = re.search(r'data-height="(\d+)"', result.stdout.decode('utf-8', errors='replace'))
     if result.returncode or not match:
         raise RuntimeError(f'{sid}: 手机校样高度检查失败')
@@ -310,7 +423,7 @@ const f=document.getElementById('issue'); f.onload=()=>{
         scroll_to = min(offset, max(0, height - 1000))
         write(scroll_to)
         raw = tmp_path / 'mobile-raw.png'
-        result = subprocess.run(base + [f'--screenshot={raw}', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
+        result = run_edge(base + [f'--screenshot={raw}', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
         if result.returncode or not raw.is_file():
             raise RuntimeError(f'{sid}: 手机校样导出失败')
         dest = out_dir / f'{number:02d}_{sid.upper()}_mobile_{part:03d}.png'
@@ -426,6 +539,17 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
             mobile = inspect_mobile(edge, html_path, tmp_path)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
             return {"ok": False, "error": str(e)}
+        mobile_errors = [f"{sid}: {error}" for sid, _ in page_docs
+                         for error in mobile.get(sid, [])]
+        missing_mobile = [sid for sid, _ in page_docs if sid not in mobile]
+        if missing_mobile:
+            return {"ok": False, "error": "手机检查未找到版面: " + ", ".join(missing_mobile)}
+        if mobile_errors:
+            result = {"ok": False, "errors": mobile_errors, "dir": str(out_dir).replace("\\", "/"),
+                      "n": 0, "pages": [], "measure": [], "mobile_width_px": 320}
+            if not want:
+                result["quality_version"] = 2
+            return result
         for i, (sid, doc) in enumerate(page_docs, 1):
             src = tmp_path / f"{sid}.html"
             raw = tmp_path / f"{sid}.raw.png"
@@ -483,6 +607,8 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
         "window_h_px": WINDOW_H,
         "measure": measure,
     }
+    if not want:
+        payload["quality_version"] = 2
     return payload
 
 

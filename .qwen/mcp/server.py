@@ -173,7 +173,7 @@ def ingest(
 
 
 @mcp.tool(
-    description="Save 版式 JSON, 校对 md, 版面 report, or 核稿/核图 JSON receipt. Receipt requires date, current candidate fingerprint and items covering all actual story/figure IDs, each with status (通过/硬伤/待核) and concrete basis. Run complete review first. kind=版式|校对|版面|核稿|核图|终审. 终审 requires passing same-fingerprint 核稿 and 核图, measured full-issue review, and independent page-by-page desktop and mobile inspection with concrete basis; use existing final-review JSON fields plus basis on root, every desktop page, every image, and mobile.pages mapping each page ID to its inspection basis.",
+    description="Save 版式, 校对, 版面 or a receipt. For 核稿/核图 use current complete review.receipt_details with each actual ID, status, distinct observations and checked source/draft or rights/image references. 终审 requires both passing receipts and object-specific desktop, 320px and image observations from inspected proofs. Fields and retry actions are in rules/acceptance.md.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -278,11 +278,11 @@ def copy(date: str, id: str, title: str, line: str, source: str = "", kind: str 
         argv.extend(["--source", source.strip()])
     if chars:
         argv.extend(["--chars", str(int(chars))])
-    return _json(_run(argv, timeout=180))
+    return _json(_run(argv, timeout=3600))
 
 
 @mcp.tool(
-    description="Write only stories selected in this issue's validated evidence table. Optional ids reruns selected drafts. Returns manuscript paths and lengths.",
+    description="Write only selected stories from saved evidence. Continue the ordinary batch from its saved checkpoint. Inspect quality.errors and pending_ids for targeted evidence or story repairs before makeup.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False),
     structured_output=False,
 )
@@ -302,7 +302,7 @@ def copy_lineup(date: str, ids: str = "", force: bool = False, from_materials: b
 
 
 @mcp.tool(
-    description="Turn 稿件 MD into desk/稿件/<date>/目录.json. Makeup fills slots from this. Returns n, items (id/hed/kind/role/chars/n_para/source/pic), total_chars. Never bodies.",
+    description="Measure current selected drafts. quality.ok, errors, body_chars and pending_ids determine whether makeup can begin. items list story IDs, titles and body lengths.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -324,7 +324,7 @@ def compose(date: str) -> str:
 
 
 @mcp.tool(
-    description="Review the prepared candidate, export issue PNGs and report layout blockers. Omit pages to record one complete candidate check.",
+    description="Review the prepared candidate in the browser. Omit pages for issuance. On success receipt_details identifies each current draft, source, figure and page for the independent work stations.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -334,7 +334,16 @@ def review(date: str, pages: str = "") -> str:
     argv = ["review", "--date", date.strip()]
     if (pages or "").strip():
         argv.extend(["--pages", pages.strip()])
-    return _json(_run(argv, timeout=300))
+    return _json(_run(argv, timeout=900))
+
+
+@mcp.tool(
+    description="Read current evidence locators, hashes and anchors after complete issue review, without rendering again. group=stories|figures|pages. Optionally request a single id. Open the originals and proofs to inspect them.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
+    structured_output=False,
+)
+def review_inputs(date: str, group: str, id: str = "") -> str:
+    return _json(_run(["review-inputs", "--date", date.strip(), "--group", group.strip(), "--id", id.strip()], timeout=60))
 
 
 @mcp.tool(

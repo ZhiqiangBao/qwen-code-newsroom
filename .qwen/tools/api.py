@@ -156,10 +156,13 @@ def _chat_openai(ep: dict, messages: list[dict], cfg: dict) -> dict:
             )
             parts: list[str] = []
             reasoning = False
+            finish_reason = None
             for chunk in completion:
                 if not chunk.choices:
                     continue
-                delta = chunk.choices[0].delta
+                choice = chunk.choices[0]
+                finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+                delta = choice.delta
                 if getattr(delta, "reasoning_content", None):
                     reasoning = True
                 if getattr(delta, "content", None):
@@ -179,6 +182,7 @@ def _chat_openai(ep: dict, messages: list[dict], cfg: dict) -> dict:
                 "v1": v1,
                 "reasoning": reasoning,
                 "stream": True,
+                "finish_reason": finish_reason,
             }
         completion = client.chat.completions.create(
             extra_body={"enable_thinking": False},
@@ -208,6 +212,7 @@ def _chat_openai(ep: dict, messages: list[dict], cfg: dict) -> dict:
             "v1": v1,
             "reasoning": bool(getattr(msg, "reasoning_content", None)),
             "stream": False,
+            "finish_reason": getattr(completion.choices[0], "finish_reason", None),
         }
     except Exception as e:
         detail = getattr(e, "message", None) or str(e)
@@ -253,6 +258,7 @@ def _chat_local(ep: dict, messages: list[dict], cfg: dict) -> dict:
         "usage": body.get("usage") or {},
         "v1": v1,
         "reasoning": bool((msg.get("reasoning_content") or "").strip()),
+        "finish_reason": body["choices"][0].get("finish_reason"),
     }
 
 
@@ -283,7 +289,7 @@ def prepare(ep: dict, start: bool = True) -> dict:
             ep["base_url"] = found.get("v1") or llama.v1_url(found["base_url"])
             return {"ok": True, "endpoint": ep, "already": True, "port": found.get("port"), "models": names}
         if found.get("ok") and want and want not in names:
-            return {"ok": False, "error": f"本地服务模型 {names or '未知'} 与所需模型 {want} 不符；请手动处理", "endpoint": ep}
+            return {"ok": False, "error": f"本地服务模型 {names or '未知'} 与所需模型 {want} 不符；改用其余可用端点", "endpoint": ep}
         elif not found.get("ok") and not start:
             return {"ok": False, "error": found.get("error") or "llama.cpp 未在监听", "endpoint": ep}
         started = llama.serve()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
 import os
 import tempfile
@@ -16,6 +17,7 @@ import edition
 
 KIND_HED = {"快讯": "s", "普通": "l", "深挖": "xl", "分析": "xl", "评论": "l"}
 MAX_SLOTS = 20
+WRITER_REVISION = 2
 
 
 def count_chars(text: str) -> int:
@@ -42,10 +44,22 @@ def _body_quality(story: dict, body: str, target: int | None = None) -> dict:
     return {"ok": not errors, "body_chars": chars, "han": han, "target": goal, "errors": errors}
 
 
+def _evidence_status(story: dict) -> dict:
+    facts = story.get("facts") or []
+    refs = [ref for fact in facts for ref in fact.get("refs") or []]
+    return {"facts": len(facts), "sources": len(story.get("sources") or []), "refs": len(refs),
+            "located_refs": sum(bool(str(ref.get("locator") or "").strip()) for ref in refs),
+            "excerpt_refs": sum(bool(str(ref.get("excerpt") or "").strip()) for ref in refs)}
+
+
 def _advice(story: dict) -> str:
-    return (f"对 {story['id']}（{story['title']}）安排 {story['line']} 线定向补抓原件，"
-            "核实时间线、多方表态和可比数字并更新证据表；若不足，从该线 feed 的窗口内候选中"
-            "选择有原文且可核实的其他选题，核对后替换并重新预算。不要补造事实或重复填充。")
+    status = _evidence_status(story)
+    return (f"{story['id']}（{story['title']}，{story['line']}线）：已登记 {status['facts']} 条事实、"
+            f"{status['sources']} 个来源、{status['refs']} 条引用，其中 {status['located_refs']} 条有定位、"
+            f"{status['excerpt_refs']} 条有摘录；数量不等于证据充分。定向打开原件，核实时间线、"
+            "多方表态和可比数字，将新增事实及对应定位、摘录写入证据表。若材料不足，"
+            "从该线 feed 的窗口内候选中选择有原文且可核实的其他选题，核对后替换并重新预算。"
+            "不要补造事实或重复填充。")
 
 
 def _plan_quality(stories: dict) -> dict:
@@ -177,11 +191,15 @@ def _write_copy(
     title = story["title"]
     source_path = story.get("source") or ""
     target = chars or _target(story)
-    source_names = {source["id"]: source["name"] for source in story["sources"]}
+    source_records = {source["id"]: source for source in story["sources"]}
     facts = []
-    for fact in story["facts"]:
-        credited = "／".join(dict.fromkeys(source_names[ref["source"]] for ref in fact["refs"]))
-        facts.append(f"- {fact['text']}（据{credited}）")
+    for index, fact in enumerate(story["facts"], 1):
+        references = []
+        for ref in fact["refs"]:
+            source = source_records[ref["source"]]
+            references.append(f"  来源：{source['name']}；原文：{source.get('url') or ''}；"
+                              f"定位：{ref['locator']}；摘录：{ref['excerpt']}")
+        facts.append(f"事实 {index}：{fact['text']}\n" + "\n".join(references))
     sources = "\n".join("- " + source["name"] for source in story["sources"])
     analysis = ""
     if kind == "分析":
@@ -195,7 +213,9 @@ def _write_copy(
            "不得捏造数字、引语、背景或出处，不要写工作流、提示词或思考过程。\n" + _writer_brief(root))
     user = (f"栏目：{line}\n体裁：{kind}\n标题：{title}\n篇幅参考 {target} 字。"
             "写完证据就收笔。禁止以『分析人士』『市场关注』添加证据未载明的说法。"
-            "每段注明具体出处。快讯只写一条消息。\n已核事实：\n" + "\n".join(facts)
+            "逐条事实按其下方对应来源、定位和摘录核对与归属；摘录用于核实对应事实，不得将摘录中的其他内容当作已核事实。"
+            "来源不支持或篇幅所需事实不足时停写并交编辑补证，不能猜测或凑字数。"
+            "每段注明具体出处，避免路标套话，保留原有引语的准确含义。快讯只写一条消息。\n已核事实：\n" + "\n".join(facts)
             + "\n来源：\n" + sources + analysis
             + "\n按格式输出：\n---\nkicker: 栏目\nhed: 标题\ndeck: 导语\nby: 本报综合\n---\n\n正文")
     if recovery or minimum_chars:
@@ -207,6 +227,12 @@ def _write_copy(
     for attempt in range(2):
         if not result.get("ok"):
             return result
+        if result.get("finish_reason") == "length":
+            return {"ok": False, "id": slug, "code": "completion_truncated",
+                    "error": "写稿接口明确报告输出达到长度上限，成稿不完整",
+                    "finish_reason": "length", "usage": result.get("usage") or {},
+                    "evidence": _evidence_status(story),
+                    "action": "核查模型允许的输出与上下文上限，调整写稿预算后再试；" + _advice(story)}
         text = (result.get("text") or "").strip()
         meta, body = parse_front(text)
         body = clean_copy_body(body)
@@ -231,7 +257,7 @@ def _write_copy(
             break
         if attempt:
             return {"ok": False, "id": slug, "error": "；".join(issues),
-                    "quality": quality, "action": _advice(story)}
+                    "quality": quality, "evidence": _evidence_status(story), "action": _advice(story)}
         # Keep the original evidence and editorial instructions in the retry.
         result = api.complete(messages + [{"role": "assistant", "content": text},
             {"role": "user", "content": "请重新组织事实，用可核对的时间线、比较和证据边界补足问题：" + "；".join(issues) + "。只能使用上面的事实与来源；材料不足时不要凑字数或编造。"}], role=role)
@@ -365,6 +391,27 @@ def _atomic_text(path: Path, text: str) -> None:
             Path(name).unlink(missing_ok=True)
 
 
+def _writer_signature(story: dict) -> str:
+    """Identify output budget and eligible models without storing credentials or URLs."""
+    try:
+        cfg = api.load()
+        endpoints = [ep for ep in cfg.get("endpoints") or [] if isinstance(ep, dict)]
+        if story["kind"] == "分析":
+            preferred = [ep for ep in endpoints if "analysis" in (ep.get("roles") or [])]
+            endpoints = preferred + [ep for ep in endpoints if ep not in preferred
+                                     and (not ep.get("roles") or "ordinary" in ep["roles"])]
+        else:
+            endpoints = [ep for ep in endpoints if not ep.get("roles") or "ordinary" in ep["roles"]]
+        data = {"max_tokens": cfg.get("max_tokens") or 3500,
+                "models": [{"id": ep.get("id") or "", "model": ep.get("model") or "local",
+                            "roles": ep.get("roles") or [], "thinking": bool(ep.get("thinking"))}
+                           for ep in endpoints]}
+    except (OSError, ValueError, TypeError):
+        data = {"unavailable": True}
+    payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _service_failure(result: dict) -> bool:
     # An endpoint that produced an empty or malformed completion is a per-story
     # failure; connection, authentication, HTTP and configuration failures stop
@@ -422,23 +469,39 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
             row = rows[sid]
             digest = edition.story_digest(st)
             failed = record(failure_dir / f"{sid}.json", digest)
+            if (failed and (failed.get("writer_revision") != WRITER_REVISION
+                    or (failed.get("code") == "completion_truncated"
+                        and failed.get("writer_signature") != _writer_signature(st)))):
+                failed = {}
             attempts = failed.get("attempts", 1) if failed.get("error") else 0
             if not isinstance(attempts, int) or attempts < 0:
                 attempts = 1
             if force or not row["ok"]:
                 if not force and attempts >= 2:
                     deferred.append({"ok": False, "id": sid, "error": failed["error"],
-                                     "attempts": attempts, "deferred": True, "action": _advice(st)})
+                                     "code": failed.get("code") or "", "evidence": _evidence_status(st),
+                                     "attempts": attempts, "deferred": True,
+                                     "action": (("核查模型允许的输出与上下文上限，调整写稿预算后再试；"
+                                                 if failed.get("code") == "completion_truncated" else "") + _advice(st))})
                 else:
                     initial.append((st, "draft", row, attempts))
                 continue
             volume = record(failure_dir / f"{sid}.volume.json", digest)
+            if (volume.get("result") == "needs_evidence"
+                    and (volume.get("writer_revision") != WRITER_REVISION
+                         or (volume.get("code") == "completion_truncated"
+                             and volume.get("writer_signature") != _writer_signature(st)))):
+                volume = {}
             if quality["body_chars"] < 18000 and row["target"] > row["body_chars"]:
                 if not volume:
                     expansion.append((st, "volume", row, 0))
                 else:
-                    deferred.append({"ok": False, "id": sid, "error": "本证据下扩稿已尝试，仍需补料或换题",
-                                     "deferred": True, "action": _advice(st)})
+                    truncated = volume.get("code") == "completion_truncated"
+                    deferred.append({"ok": False, "id": sid,
+                                     "error": "扩稿接口报告输出截断" if truncated else "本证据下扩稿已尝试，仍需补料或换题",
+                                     "code": volume.get("code") or "", "evidence": _evidence_status(st),
+                                     "deferred": True, "action": (("核查模型允许的输出与上下文上限，调整写稿预算后再试；"
+                                                                   if truncated else "") + _advice(st))})
         # Give independent untouched stories a turn before retrying one failed story.
         initial.sort(key=lambda job: job[3])
         expansion.sort(key=lambda job: job[2]["target"] - job[2]["body_chars"], reverse=True)
@@ -453,6 +516,7 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
         st, mode, row, attempts = available[0]
         sid = st["id"]
         digest = edition.story_digest(st)
+        writer_signature = _writer_signature(st)
         one = _write_copy(root, stamp, sid, st["title"], st["line"], st["kind"], st.get("source") or "",
                           minimum_chars=row["body_chars"] + 1 if mode == "volume" else 0,
                           recovery=bool(attempts) or mode == "volume")
@@ -460,18 +524,22 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
         if not one.get("ok"):
             one.setdefault("id", sid)
             one.setdefault("action", _advice(st))
+            one.setdefault("evidence", _evidence_status(st))
             service_failed = _service_failure(one)
             if not service_failed:
                 if mode == "volume":
                     _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
-                                 "result": "needs_evidence"}, ensure_ascii=False))
+                                 "result": "needs_evidence", "code": one.get("code") or "",
+                                 "writer_revision": WRITER_REVISION, "writer_signature": writer_signature}, ensure_ascii=False))
                 else:
                     _atomic_text(failure_dir / f"{sid}.json", json.dumps({"evidence_digest": digest,
-                                 "attempts": attempts + 1, "error": one.get("error") or "copy failed"}, ensure_ascii=False))
+                                 "attempts": 2 if one.get("code") == "completion_truncated" else attempts + 1,
+                                 "error": one.get("error") or "copy failed", "code": one.get("code") or "",
+                                 "writer_revision": WRITER_REVISION, "writer_signature": writer_signature}, ensure_ascii=False))
             failure = one
         elif mode == "volume":
             _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
-                         "result": "improved"}, ensure_ascii=False))
+                         "result": "improved", "writer_revision": WRITER_REVISION}, ensure_ascii=False))
         else:
             (failure_dir / f"{sid}.json").unlink(missing_ok=True)
         packed = pack(root, stamp)
@@ -497,7 +565,8 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
         result["error"] = "稿件待续写" if can_continue else "；".join(quality["errors"])
     if not ok:
         result["action"] = ("按 next 续写，每次最多生成一篇；不得并发调用。" if can_continue
-                            else quality["action"] or (failure or {}).get("action", "检查服务状态后再试。"))
+                            else ((failure or {}).get("action") or (deferred[0].get("action") if deferred else "")
+                                  or quality["action"] or "检查服务状态后再试。"))
     return result
 
 

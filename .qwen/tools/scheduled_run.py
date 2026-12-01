@@ -385,6 +385,7 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
 def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline: float) -> tuple[dict, str, str]:
     """Drain the writer's persisted one-story queue before asking for editorial decisions."""
     step = 0
+    handoff = ROOT / "schedule" / stamp / "写稿返工.json"
     while deadline - time.monotonic() >= 70:
         step += 1
         journal.record("copy", copy_step=step)
@@ -399,8 +400,15 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
         if result.get("continue") is True:
             continue
         if quality.get("ok"):
+            handoff.unlink(missing_ok=True)
             return candidate_check(journal, stamp, attempt, deadline)
         summary = {key: result[key] for key in ("error", "action", "pending_ids") if key in result}
+        summary["failures"] = [{"id": row.get("id"), "error": str(row.get("error", ""))[:160]}
+                               for row in result.get("failures", [])]
+        feedback = {key: result.get(key) for key in ("error", "quality", "plan", "failures", "action", "pending_ids")}
+        feedback["log"] = out.relative_to(ROOT).as_posix()
+        publish._atomic_write(handoff, json.dumps(feedback, ensure_ascii=False).encode("utf-8"))
+        summary["report"] = handoff.relative_to(ROOT).as_posix()
         return {}, "copy_repair", ("查本期 pack 与最近的 copy 回执，按 ID 补证、换题或修复写稿服务；"
                                    "完成输入修正后继续普通写稿批次。" + json.dumps(summary, ensure_ascii=False))
     raise FailedRun("本轮写稿时间已用尽，下次从已保存的稿件和证据继续")

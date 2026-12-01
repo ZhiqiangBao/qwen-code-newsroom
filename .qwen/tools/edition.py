@@ -74,6 +74,8 @@ def _check_story(story: dict, start: date, end: date) -> str:
     if not ID.fullmatch(sid) or story.get("kind") not in KINDS or story.get("line") not in LINES:
         raise ValueError(f"稿件 ID、采访线或体裁无效：{sid}")
     _required(story, "title")
+    if "target_chars" in story and (type(story["target_chars"]) is not int or not 1 <= story["target_chars"] <= 2800):
+        raise ValueError(f"稿件目标字数须为 1–2800 的整数：{sid}")
     event = issue_date(_required(story, "event_date"))
     if not start <= event < end:
         raise ValueError(f"事件日期不在本期取材窗口：{sid}")

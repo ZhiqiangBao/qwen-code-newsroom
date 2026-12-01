@@ -4,6 +4,7 @@
 
 - 顶层填写 `date` 和 `stories`。日期为刊头日期，事件须在此前七天内。旧资料可以作为背景来源，发布日期须早于刊头日期。
 - 每篇写 `id`、`line`、`kind`、`title`、`event_date` 与 `risk`。体裁取 `普通`、`快讯`、`深挖`、`分析`、`评论`。风险取 `normal` 或 `high`。有取材底稿时可写相对路径 `source`。
+- 按预分版给证据充足的稿件填写正整数 `target_chars`。批量写稿沿用每篇的约稿字数，完稿后按实测字数排版。未填写时仍根据体裁和已核事实量约稿。
 - `sources` 中每个来源写 `id`、`name`、`url`、`published_at`、`kind` 和 `origin`。来源类型取 `primary`、`independent` 或 `secondary`。引用同一原件的转述共享 `origin`，即使媒体名不同。
 - `facts` 的每项填写 `text` 和 `refs`。每条引用写 `source`（来源 ID）、`locator`（如披露编号、章节、表格行、视频时间）和短 `excerpt`。数字将单位、统计周期和时点写在事实中；自行计算注明公式和原始数字。正文会生成来源链接，定位和摘录留在证据表。
 - 一期选一篇 `分析`，另写 `question`、`baseline`、`limit`。填读者的具体问题、可核的比较基准和结论的边界，并为比较双方各登记事实。

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -81,15 +82,25 @@ def edition_lock(stamp: str):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def command(argv: list[str], journal: Journal, name: str, timeout: float) -> tuple[int, Path, Path]:
+def command(argv: list[str], journal: Journal, name: str, timeout: float,
+            progress: Callable[[], None] | None = None) -> tuple[int, Path, Path]:
     stdout = journal.path / f"{name}.stdout.log"
     stderr = journal.path / f"{name}.stderr.log"
     with stdout.open("wb") as out, stderr.open("wb") as err:
         child = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL,
                                  stdout=out, stderr=err, creationflags=subprocess.CREATE_NO_WINDOW)
         try:
-            child.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = max(0, deadline - time.monotonic())
+                try:
+                    child.wait(timeout=min(60, remaining) if progress else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    progress()
+        except BaseException:
             if child.poll() is None:
                 subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
@@ -124,8 +135,11 @@ def last_record(path: Path) -> dict:
 
 
 def mcp_check(journal: Journal, attempt: int) -> None:
-    from mcp.client.session import ClientSession
-    from mcp.client.stdio import StdioServerParameters, stdio_client
+    try:
+        from mcp.client.session import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+    except ImportError as exc:
+        raise FailedRun("计划任务指定的 Python 缺少 MCP 客户端") from exc
 
     config = json.loads((ROOT / ".qwen" / "settings.json").read_text(encoding="utf-8"))
     desk = config["mcpServers"]["desk"]
@@ -197,22 +211,73 @@ def transient_qwen_exit(out: Path, err: Path) -> bool:
     return False
 
 
+def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: float) -> str:
+    """Finish already edited pages through the same checks as the interactive desk."""
+    for stage in ("compose", "prepare", "review"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FailedRun("本次运行时间已用尽")
+        journal.record(stage)
+        name = f"{stage}-{attempt}"
+        if (journal.path / f"{name}.stdout.log").exists():
+            name += "-after-edit"
+        code, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", stage, "--date", stamp],
+                               journal, name, remaining)
+        result = last_record(out)
+        if code or result.get("ok") is not True:
+            problems = [result.get("error"), *result.get("errors", []), *result.get("issue", {}).get("errors", [])]
+            return "、".join(str(problem) for problem in problems if problem) or f"{stage} 未完成，见 {out.name}"
+    return ""
+
+
+def record_desk_progress(journal: Journal, stamp: str) -> None:
+    desk = ROOT / "desk"
+    proof = desk / "版面" / stamp
+    saved = {
+        "materials": sum(1 for p in (desk / "素材" / stamp).glob("*/*.md") if p.is_file()),
+        "evidence": (desk / "证据" / f"{stamp}.json").is_file(),
+        "drafts": sum(1 for p in (desk / "稿件" / stamp).glob("*.md") if p.is_file()),
+        "layout": (desk / "版式" / f"{stamp}.json").is_file(),
+        "images": sum(1 for p in (ROOT / "img" / stamp).glob("*") if p.is_file()),
+        "proofs": sum(1 for p in proof.glob("*.png") if p.is_file()),
+    }
+    if saved != journal.data.get("saved"):
+        journal.record("candidate", saved=saved)
+
+
 def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
     existing = publish.reviewed_status(ROOT, stamp)
     if existing.get("ok"):
         return {"outcome": "reused", "fingerprint": existing["fingerprint"], "index": existing["index"]}
+    blocker = ""
+    if (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
+        blocker = finish_saved_layout(journal, stamp, attempt, deadline)
+        if not blocker:
+            result = publish.reviewed_status(ROOT, stamp)
+            if result.get("ok"):
+                return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+            blocker = result["error"]
+        journal.record("editor_needed", editorial_blocker=blocker)
     preflight(args, journal, attempt)
     budget = int(deadline - time.monotonic())
     if budget < 60:
         raise FailedRun("本次运行时间已用尽")
     journal.record("candidate")
+    record_desk_progress(journal, stamp)
     brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
     prompt = f"刊头日期：{stamp}\n\n{brief}"
+    if blocker:
+        prompt += f"\n本期已有版式。编辑台发现以下待修项，请从对应稿件或版位继续：{blocker}"
     code, out, err = command([args.node, args.qwen_cli, "-p", prompt, "--approval-mode", "auto-edit",
                               "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "json"],
-                             journal, f"qwen-{attempt}", budget + 20)
+                             journal, f"qwen-{attempt}", budget + 20,
+                             progress=lambda: record_desk_progress(journal, stamp))
+    record_desk_progress(journal, stamp)
     journal.record("candidate_review", process_exit=code)
     result = publish.reviewed_status(ROOT, stamp)
+    if not result.get("ok") and (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
+        blocker = finish_saved_layout(journal, stamp, attempt, deadline)
+        result = {"error": blocker} if blocker else publish.reviewed_status(ROOT, stamp)
     if not result.get("ok"):
         reason = result.get("error") or "Qwen 异常退出"
         failure = f"候选校验未通过：{reason}" if not code else f"Qwen 退出且无可用候选：{reason}"

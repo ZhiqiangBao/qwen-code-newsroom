@@ -86,7 +86,7 @@ def write_copy(
     title = story["title"]
     source_path = story.get("source") or ""
     nominal = {"快讯": 140, "普通": 550, "深挖": 1400, "分析": 2600, "评论": 900}[kind]
-    target = chars or min(nominal, max(120, 120 * len(story["facts"])))
+    target = chars or story.get("target_chars") or min(nominal, max(120, 120 * len(story["facts"])))
     source_names = {source["id"]: source["name"] for source in story["sources"]}
     facts = []
     for fact in story["facts"]:
@@ -428,6 +428,8 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
     week_map = "一二三四五六日"
     week = week_map[dt.weekday()]
     suffix = (lineup or {}).get("title_suffix") or (metas.get(pages[0].get("lead") or "", {}).get("hed") or "")
+    issue_stylesheet = Path("desk", "版式", f"{stamp}.css")
+    stylesheet = issue_stylesheet.as_posix() if (root / issue_stylesheet).is_file() else "css/site.css"
     nav = "".join(f'<a href="#{p["id"]}">{html.escape(_page_label(p))}</a>' for p in pages)
     chunks = [
         "<!DOCTYPE html>",
@@ -438,7 +440,7 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         f"<title>星期时报 · {dt.year} 年 {dt.month} 月 {dt.day} 日 · {html.escape(suffix)}</title>",
         '<link rel="preconnect" href="https://fonts.googleapis.com" />',
         '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />',
-        '<link rel="stylesheet" href="css/site.css" />',
+        f'<link rel="stylesheet" href="{stylesheet}" />',
         "</head>",
         "<body>",
         f'<nav class="nav">\n{nav}\n</nav>',

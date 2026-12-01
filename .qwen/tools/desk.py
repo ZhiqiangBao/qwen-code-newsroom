@@ -637,6 +637,8 @@ def cmd_materials(args) -> dict:
         for path in sorted(folder.rglob("*")):
             if not path.is_file():
                 continue
+            if ".source-cache" in path.relative_to(folder).parts:
+                continue
             if path.suffix.lower() not in {".md", ".json"}:
                 continue
             if path.name in skip or path.name.startswith("目录-"):

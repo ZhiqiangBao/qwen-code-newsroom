@@ -138,6 +138,16 @@ def _atomic_write(path: Path, data: bytes) -> None:
             os.unlink(temp)
 
 
+def _editor_files(root: Path, stamp: str) -> list[Path]:
+    layout = root / 'desk' / '版式'
+    drafts = root / 'desk' / '稿件' / stamp
+    return [layout / f'{stamp}.json', layout / f'{stamp}.css', *sorted(drafts.rglob('*.md'))]
+
+
+def _editor_hashes(root: Path, paths: list[Path]) -> dict[str, str]:
+    return {p.relative_to(root).as_posix(): _hash(p.read_bytes()) for p in paths if p.is_file()}
+
+
 def prepare(root: Path, stamp: str) -> dict:
     root = Path(root).resolve()
     try:
@@ -161,6 +171,7 @@ def prepare(root: Path, stamp: str) -> dict:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
             manifest = {'date': stamp, 'evidence': evidence, 'fingerprint': fingerprint,
+                        'editor_inputs': _editor_hashes(root, _editor_files(root, stamp)),
                         'files': {name: _hash(data) for name, data in sorted(files.items())}}
             (stage / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
             if backup.exists():
@@ -251,7 +262,7 @@ def _require_final_review(path: Path | None, fingerprint: str, page_ids: list[st
         raise ValueError('主编尚未确认 320px 版的阅读顺序、导航或出处链接')
 
 
-def _reviewed_candidate(root: Path, stamp: str) -> tuple[str, dict[str, bytes], list[str], set[str]]:
+def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False) -> tuple[str, dict[str, bytes], list[str], set[str]]:
     folder = root / 'desk' / '版面' / stamp / '候选'
     if not folder.resolve().is_relative_to(root):
         raise ValueError('candidate directory escapes project root')
@@ -275,6 +286,19 @@ def _reviewed_candidate(root: Path, stamp: str) -> tuple[str, dict[str, bytes], 
     fingerprint = _fingerprint(stamp, evidence, files)
     if fingerprint != manifest.get('fingerprint'):
         raise ValueError('candidate fingerprint does not match manifest')
+    if check_inputs:
+        paths = _editor_files(root, stamp)
+        if 'editor_inputs' in manifest:
+            if manifest['editor_inputs'] != _editor_hashes(root, paths):
+                raise ValueError('稿件或版式已修改，需要重新拼版')
+        else:
+            # Older candidates have no input hashes. Their proof time is the last known review.
+            reviewed_at = (folder.parent / 'layout.json').stat().st_mtime_ns
+            if any(p.is_file() and p.stat().st_mtime_ns > reviewed_at for p in paths):
+                raise ValueError('校样之后有编辑改动，需要重新拼版')
+        html, assets = _package(root, stamp, (root / f'{stamp}.html').read_text(encoding='utf-8'))
+        if {'index.html': html.encode('utf-8'), **assets} != files:
+            raise ValueError('成报、图片或样式已修改，需要重新打包校样')
     document = files['index.html'].decode('utf-8')
     edition.check_document(root, stamp, document)
     quality = issue_quality.check_issue(document, edition.load_evidence(root, stamp))
@@ -291,7 +315,7 @@ def reviewed_status(root: Path, stamp: str) -> dict:
     root = Path(root).resolve()
     try:
         stamp = _day(stamp)
-        fingerprint, _, _, _ = _reviewed_candidate(root, stamp)
+        fingerprint, _, _, _ = _reviewed_candidate(root, stamp, check_inputs=True)
         return {'ok': True, 'date': stamp, 'fingerprint': fingerprint,
                 'index': f'desk/版面/{stamp}/候选/index.html'}
     except (OSError, ValueError, UnicodeError, json.JSONDecodeError, TypeError) as exc:

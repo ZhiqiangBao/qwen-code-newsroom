@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -552,7 +552,7 @@ def old_candidates(stamp: str) -> list[str]:
 def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
     journal = Journal(stamp, mode)
     try:
-        with edition_lock(stamp):
+        with (nullcontext() if mode == "check" else edition_lock(stamp)):
             try:
                 journal.record("startup", attempt=1, process_exit=None)
                 deadline = time.monotonic() + seconds

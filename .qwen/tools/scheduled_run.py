@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import subprocess
@@ -80,14 +81,14 @@ def edition_lock(stamp: str):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def command(argv: list[str], journal: Journal, name: str, timeout: float, *, request: str | None = None) -> tuple[int, Path, Path]:
+def command(argv: list[str], journal: Journal, name: str, timeout: float) -> tuple[int, Path, Path]:
     stdout = journal.path / f"{name}.stdout.log"
     stderr = journal.path / f"{name}.stderr.log"
     with stdout.open("wb") as out, stderr.open("wb") as err:
-        child = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.PIPE if request is not None else subprocess.DEVNULL,
+        child = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL,
                                  stdout=out, stderr=err, creationflags=subprocess.CREATE_NO_WINDOW)
         try:
-            child.communicate(input=request.encode("utf-8") if request is not None else None, timeout=timeout)
+            child.wait(timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             if child.poll() is None:
                 subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
@@ -123,20 +124,29 @@ def last_record(path: Path) -> dict:
 
 
 def mcp_check(journal: Journal, attempt: int) -> None:
+    from mcp.client.session import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
     config = json.loads((ROOT / ".qwen" / "settings.json").read_text(encoding="utf-8"))
-    allowed = set(config["mcpServers"]["desk"]["includeTools"])
-    requests = [
-        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                                                 "clientInfo": {"name": "monday-times", "version": "1"}}},
-        {"method": "notifications/initialized"},
-        {"id": 2, "method": "tools/list", "params": {}},
-    ]
-    request = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in requests)
-    code, out, _ = command([sys.executable, "-B", ".qwen/mcp/server.py"], journal, f"mcp-{attempt}", 20, request=request)
-    reply = last_record(out)
-    names = {tool["name"] for tool in reply.get("result", {}).get("tools", [])}
-    if code or reply.get("id") != 2 or not REQUIRED_TOOLS <= names & allowed:
-        raise FailedRun("MCP 无法提供完整的候选编审工具", process_exit=code)
+    desk = config["mcpServers"]["desk"]
+    server = StdioServerParameters(command=sys.executable, args=["-B", *desk["args"]],
+                                   cwd=ROOT, env=desk.get("env", {}))
+    log = journal.path / f"mcp-{attempt}.stderr.log"
+
+    async def discover() -> set[str]:
+        with log.open("w", encoding="utf-8") as err:
+            async with stdio_client(server, errlog=err) as streams, ClientSession(*streams) as session:
+                await session.initialize()
+                reply = await session.list_tools()
+                return {tool.name for tool in reply.tools}
+
+    try:
+        names = asyncio.run(asyncio.wait_for(discover(), timeout=20))
+    except Exception as exc:
+        raise FailedRun(f"编辑台 MCP 握手或列举工具失败（{type(exc).__name__}），详见 {log.name}") from exc
+    missing = REQUIRED_TOOLS - (names & set(desk["includeTools"]))
+    if missing:
+        raise FailedRun("编辑台缺少候选编审工具：" + "、".join(sorted(missing)))
 
 
 def collect(journal: Journal, stamp: str, attempt: int) -> dict:

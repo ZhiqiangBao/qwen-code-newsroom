@@ -1,0 +1,20 @@
+/* A1 only: the lead heading spans the paper; the second story starts a new module. */
+#a1 .flow > article:first-child > .article-heading {
+  column-span: all;
+  margin: 0 0 12px;
+  padding: 0 0 9px;
+  border-bottom: 2px solid var(--ink, #111);
+}
+#a1 .flow > article:first-child > .article-heading .hed {
+  font-size: 33px;
+  line-height: 1.1;
+}
+#a1 .flow > article + article {
+  border-top: 1px solid var(--ink, #111);
+  margin-top: 12px;
+  padding-top: 10px;
+}
+#a1 .flow > article + article > .article-heading .hed {
+  font-size: 20px;
+  line-height: 1.18;
+}

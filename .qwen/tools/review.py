@@ -14,7 +14,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-QUALITY_VERSION = 3
+QUALITY_VERSION = 4
 PAGE_W = 912
 WINDOW_H = 3600
 SCALE = 2
@@ -334,8 +334,9 @@ addEventListener('load', () => {
   document.body.setAttribute('data-review-errors', JSON.stringify(errors));
 });
 </script>""".replace('INNER', 'true' if inner else 'false')
-    script = script.replace("  document.body.setAttribute('data-review-columns'", "  checkText(page, errors, '桌面');\n  checkFigures(page, errors, '桌面');\n  document.body.setAttribute('data-review-columns'")
-    script = script.replace('<script>', '<script>' + TEXT_CHECK, 1)
+    import layout_gaps
+    script = script.replace("  document.body.setAttribute('data-review-columns'", "  checkText(page, errors, '桌面');\n  checkFigures(page, errors, '桌面');\n  checkPageGaps(page, errors);\n  document.body.setAttribute('data-review-columns'")
+    script = script.replace('<script>', '<script>' + TEXT_CHECK + layout_gaps.GAP_CHECK, 1)
     source = src_html.read_text(encoding="utf-8").replace('</body>', script + '</body>')
     src_html.write_text(source, encoding="utf-8")
     result = run_edge(
@@ -447,13 +448,29 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
         page_docs = [(sid, doc) for sid, doc in page_docs if sid.lower() in want]
     if not page_docs:
         return {"ok": False, "error": "no matching pages"}
+    import issue_quality
+    artifacts = issue_quality.read_issue(raw_html).copy_artifacts
+    if want:
+        artifacts = [item for item in artifacts if item["page"] in want]
     try:
         edge = find_edge()
     except FileNotFoundError as e:
         return {"ok": False, "error": str(e)}
+    import prelayout_measure
+    preliminary = prelayout_measure.measure(html_path)
+    if not preliminary.get("ok"):
+        return {"ok": False, "error": preliminary.get("error") or "初排图片或版面测量未完成",
+                "prelayout": preliminary}
+    pre_pages = {item["id"].lower(): item for item in preliminary["pages"]}
+    if any(sid.lower() not in pre_pages for sid, _ in page_docs):
+        return {"ok": False, "error": "初排未覆盖全部待量尺版面", "prelayout": preliminary}
+
     def inspect_one(job):
         i, (sid, doc) = job
-        errors, columns = [], []
+        pre = pre_pages[sid.lower()]
+        errors = [f"{sid}: {issue}" for issue in pre["paper_errors"]]
+        errors.extend(issue_quality.copy_artifact_error(item) for item in artifacts if item["page"] == sid.lower())
+        columns = []
         exported = None
         measure = None
         with tempfile.TemporaryDirectory(prefix="layout-page-") as tmp:
@@ -476,18 +493,30 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
                 note = crop_sentinel(raw)
                 if note:
                     raise RuntimeError(note)
+                # Never trim a page when screenshot and initial render disagree.
+                with Image.open(raw) as png:
+                    actual_height = png.height / scale
+                geometry_changed = abs(actual_height - pre["natural_height_px"]) > 2
+                if geometry_changed:
+                    errors.append(f"{sid}: [排版变化] 初排 {pre['natural_height_px']:.2f}px，校样 {actual_height:.2f}px；请重新初排")
+                if not pre["paper_errors"] and not geometry_changed:
+                    with Image.open(raw) as png:
+                        page_image = png.convert("RGB")
+                    canvas = Image.new("RGB", (page_w * scale, prelayout_measure.PAPER_HEIGHT * scale), paper)
+                    canvas.paste(page_image, (0, 0))
+                    canvas.save(raw)
                 proof = raw.read_bytes()
                 dest = out_dir / f"{i:02d}_{sid.upper()}.png"
                 dest.write_bytes(proof)
                 exported = dest.name
                 with Image.open(dest) as png:
                     w_px, h_px = png.size
-                failure = dimension_error(w_px, h_px, scale)
-                if failure:
-                    errors.append(f"{sid}: {failure}（{dest.name}）")
                 measure = {"id": sid.lower(), "page": dest.name, "px": [w_px, h_px],
                            "ratio": round(h_px / w_px, 2) if w_px else None,
-                           "sha256": hashlib.sha256(proof).hexdigest(), "columns": columns}
+                           "sha256": hashlib.sha256(proof).hexdigest(), "columns": columns,
+                           "natural_height_px": pre["natural_height_px"],
+                           "last_content_bottom_px": pre["last_content_bottom_px"],
+                           "artificial_height": pre["artificial_height"]}
             except (OSError, RuntimeError, ValueError) as exc:
                 errors.append(f"{sid}: 校样处理失败：{exc}")
         return errors, exported, measure
@@ -502,6 +531,7 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
     payload = {
         "ok": not errors,
         "errors": errors,
+        "copy_artifacts": artifacts,
         "dir": str(out_dir).replace("\\", "/"),
         "n": len(exported),
         "pages": exported,
@@ -510,6 +540,8 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
         "expect_png_width_px": PAGE_W * scale,
         "window_h_px": WINDOW_H,
         "measure": measure,
+        "prelayout": preliminary,
+        "paper_height_px": prelayout_measure.PAPER_HEIGHT,
         "page_feedback": [{"id": sid.lower(), "errors": row[0],
                            "ratio": row[2]["ratio"] if row[2] else None}
                           for (_, (sid, _)), row in zip(enumerate(page_docs, 1), results)],

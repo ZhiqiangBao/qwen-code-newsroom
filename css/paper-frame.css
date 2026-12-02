@@ -1,0 +1,15 @@
+/* Physical paper is separate from the naturally sized content inside it. */
+.paper-frame {
+  width: min(912px, calc(100vw - 24px));
+  min-height: 1440px;
+  margin: 18px auto;
+  display: flow-root;
+  background: var(--paper, #f4f1ea);
+  box-shadow: 0 3px 14px rgba(0, 0, 0, .28);
+}
+.paper-frame > .page {
+  width: 100%;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+}

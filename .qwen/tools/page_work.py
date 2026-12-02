@@ -343,9 +343,31 @@ def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None,
         except (ValueError, KeyError, TypeError):
             continue
         leads.append(i)
+    # Preserve the existing A1 choice when it is still an eligible headline.
+    # A previous layout may be stale as a whole; its lead is only a preference,
+    # and the full partition below must still pass with the current lineup.
+    preferences = []
+    for path in (root / "desk" / "版式" / f"{stamp}.json",
+                 root / ".qwen" / "tmp" / f"pending-layout-{stamp}.json"):
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(saved, dict) or saved.get("date", stamp) != stamp:
+                continue
+            pages = saved.get("pages") or []
+            first = next((page for page in pages if isinstance(page, dict) and page.get("id") == "a1"), {})
+            selected = first.get("lead")
+            if isinstance(selected, str) and selected not in preferences:
+                preferences.append(selected)
+        except (OSError, ValueError, TypeError):
+            continue
+    leads.sort(key=lambda i: preferences.index(stories[i]["id"]) if stories[i]["id"] in preferences else len(preferences))
     for lead in leads:
-        companions = [None] + [i for i, s in enumerate(stories) if i != lead and s["kind"] == "普通" and s["chars"] <= 500]
-        for companion in companions:
+        companions = [i for i, s in enumerate(stories) if i != lead and s["kind"] == "普通"
+                      and 350 <= s["chars"] <= 500]
+        # A1's 1,400–1,900 target is a preference, not a condition for publishing.
+        companions.sort(key=lambda i: (not 1400 <= stories[lead]["chars"] + stories[i]["chars"] <= 1900,
+                                       abs(stories[lead]["chars"] + stories[i]["chars"] - 1650)))
+        for companion in [*companions, None]:
             front = {lead} | ({companion} if companion is not None else set())
             choices = [(0, False, ())]
             for letter, line in PAGE_LINES.items():

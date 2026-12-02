@@ -32,6 +32,8 @@ class _IssueReader(HTMLParser):
         self.figure = None
         self.paragraph = None
         self.caption = None
+        self.copy_text = None
+        self.copy_artifacts = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
@@ -57,6 +59,9 @@ class _IssueReader(HTMLParser):
                     self.errors.append(f"稿件嵌套：{sid}")
                 self.story = {"id": sid, "paragraphs": [], "kicker": "", "started": False, "flow": next((entry[1] for entry in reversed(self.stack) if "flow" in entry[1]), set())}
                 self.page["stories"].append(self.story)
+                self.copy_text = []
+            if self.copy_text is not None and tag in {"p", "br", "h1", "h2", "h3", "h4", "h5", "h6"}:
+                self.copy_text.append("\n")
             if tag == "figure" and self.story is None:
                 self.errors.append("图片不在稿件内，无法确定归属")
             if self.story is not None:
@@ -100,6 +105,10 @@ class _IssueReader(HTMLParser):
     def handle_data(self, data):
         if self.stack and self.stack[-1][2]:
             return
+        if self.copy_text is not None and not any(
+                tag in {"figure", "table", "pre", "code", "script", "style", "template"} or "article-sources" in classes
+                for tag, classes, _ in self.stack):
+            self.copy_text.append(data)
         if self.story is not None and any("kicker" in classes for _, classes, _ in self.stack):
             self.story["kicker"] += data
         if self.paragraph is not None:
@@ -117,6 +126,10 @@ class _IssueReader(HTMLParser):
         if tag == "figure":
             self.figure = None
         if tag == "article":
+            if self.copy_text is not None and self.story is not None and self.page is not None:
+                self.copy_artifacts.extend({**item, "page": self.page["id"], "id": self.story["id"]}
+                                           for item in catalog.reader_copy_artifacts("".join(self.copy_text)))
+            self.copy_text = None
             self.story = None
         if tag == "section" and self.page is not None:
             self.page = None
@@ -126,11 +139,22 @@ class _IssueReader(HTMLParser):
                 break
 
 
-def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
+def read_issue(document: str) -> _IssueReader:
     reader = _IssueReader()
     reader.feed(document)
     reader.close()
+    return reader
+
+
+def copy_artifact_error(item: dict) -> str:
+    return f"{item['page'].upper()} 稿件 {item['id']} 含见报文字残留「{item['text']}」"
+
+
+def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
+    reader = read_issue(document)
     errors = reader.errors
+    if not legacy:
+        errors.extend(copy_artifact_error(item) for item in reader.copy_artifacts)
     pages = reader.pages
     if not 8 <= len(pages) <= 10:
         errors.append(f"全刊须为 8–10 版，实际 {len(pages)} 版")
@@ -266,7 +290,8 @@ def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
         errors.append("缺少正文至少 2500 个汉字、独占 n2 且无 wide 图的长稿")
     if not 2 <= figures <= 5:
         errors.append(f"全刊须有 2–5 张文章配图，实际 {figures} 张")
-    return {"ok": not errors, "errors": errors, "pages": pages, "figures": figures, "body_chars": total, "heavy": heavy}
+    return {"ok": not errors, "errors": errors, "pages": pages, "figures": figures, "body_chars": total,
+            "heavy": heavy, "copy_artifacts": reader.copy_artifacts}
 
 
 def check_figure_bindings(quality: dict, lineup: dict, asset_bytes, layout_bytes) -> None:
@@ -300,10 +325,11 @@ def check_figure_bindings(quality: dict, lineup: dict, asset_bytes, layout_bytes
         if len(fig["images"]) != 1:
             raise ValueError(f"图位 {fid} 缺少唯一图片")
         img = fig["images"][0]
-        caption = normalize(plan.get("cap"))
+        caption = normalize(catalog.edit_reader_text(str(plan.get("cap") or ""))[0])
         if plan.get("source_url"):
             caption = normalize(caption + " 图片来源")
-        if normalize(fig.get("caption")) != caption or normalize(img.get("alt")) != normalize(plan.get("alt")):
+        alt = normalize(catalog.edit_reader_text(str(plan.get("alt") or ""))[0])
+        if normalize(fig.get("caption")) != caption or normalize(img.get("alt")) != alt:
             raise ValueError(f"图位 {fid} 的图注或替代文字与版式不一致")
         if fig.get("kind") != (plan.get("kind") or "") or fig.get("origin") != (plan.get("origin") or "") or fig.get("source") != (plan.get("source_url") or ""):
             raise ValueError(f"图位 {fid} 的来源或类型与版式不一致")

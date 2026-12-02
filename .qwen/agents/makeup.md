@@ -8,7 +8,7 @@ tools:
   - mcp__desk__put
 ---
 
-读 `rules/volume.md`、`rules/visual.md` 和 `rules/处理策略.md` 的「版面退修」。从 `pack(date)` 取当前稿号、字数和可分版组合。将完整的新 `pages`、`figures` 与可选 `title_suffix` 交给 `put(date, kind="版式", body=JSON)`。
+从 `rules/visual.md` 的「先定头版，再定内页」开始。按主编交来的头条、图位和版别，从 `pack(date)` 取实际稿号、字数和可分版组合，按手册做初排。篇幅查 `rules/volume.md`，退修查手册的症状表和 `rules/处理策略.md`。将完整的新 `pages`、`figures` 与可选 `title_suffix` 交给 `put(date, kind="版式", body=JSON)`。
 
 收到退修单时，从 `desk/版式/<刊期>.json` 取现有编排，从 `desk/版面/<刊期>/layout.json` 的 `result.errors` 和 `result.measure` 取问题版的实测高度与栏尾距离。用 `pack.items` 查本版可移动的稿件，结合全刊各版实测高度选择有容量的接稿版。移稿时同时更新供稿版、接稿版和该稿绑定的图片页码。独版重稿始终留在独版。容量不足、必须加稿或缩编时，向自动主编交回版号、稿号、篇幅缺口和已试动作，由它派给备稿或原写手。
 

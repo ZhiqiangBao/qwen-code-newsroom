@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.qwen' / 'tools'))
 import review
+import prelayout_measure
 
 SVG = 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="200" height="100"%3E%3Crect width="200" height="100" fill="blue"/%3E%3C/svg%3E'
 
@@ -59,8 +60,10 @@ class LayoutGate(unittest.TestCase):
         def screenshot(edge, src, dest, width, scale):
             dirs.append(src.parent)
             barrier.wait()
-            Image.new('RGB', (912 * scale, 1300 * scale), 'white').save(dest)
-        with patch.object(review, 'screenshot', side_effect=screenshot), \
+            Image.new('RGB', (912 * scale, 1400 * scale), 'white').save(dest)
+        preliminary = {'ok': True, 'pages': [{'id': sid, 'paper_errors': [], 'natural_height_px': 1400, 'last_content_bottom_px': 1390, 'artificial_height': False} for sid in ('a1', 'a2')]}
+        with patch.object(prelayout_measure, 'measure', return_value=preliminary), \
+             patch.object(review, 'screenshot', side_effect=screenshot), \
              patch.object(review, 'inspect_page', return_value=([], [])), \
              patch.object(review, 'crop_sentinel', return_value=None):
             result = review.run(path, self.root / 'output')
@@ -73,7 +76,9 @@ class LayoutGate(unittest.TestCase):
         path = self.page('<p>测试内容</p>')
         def shot(edge, src, dest, width, scale):
             Image.new('RGB', (912 * scale, 1900 * scale), 'white').save(dest)
-        with patch.object(review, 'screenshot', side_effect=shot), \
+        preliminary = {'ok': True, 'pages': [{'id': 'a1', 'paper_errors': ['[长卷] 超出'], 'natural_height_px': 1900, 'last_content_bottom_px': 1890, 'artificial_height': False}]}
+        with patch.object(prelayout_measure, 'measure', return_value=preliminary), \
+             patch.object(review, 'screenshot', side_effect=shot), \
              patch.object(review, 'inspect_page', return_value=([], [])), \
              patch.object(review, 'crop_sentinel', return_value=None):
             result = review.run(path, self.root / 'output')

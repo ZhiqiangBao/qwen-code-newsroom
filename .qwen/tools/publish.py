@@ -218,6 +218,10 @@ def prepare(root: Path, stamp: str) -> dict:
         edition.check_document(root, stamp, html)
         files = {'index.html': html.encode('utf-8'), **assets}
         quality = issue_quality.check_issue(html, edition.load_evidence(root, stamp))
+        if quality['copy_artifacts']:
+            return {'ok': False, 'cmd': 'prepare', 'date': stamp, 'code': 'copy_artifacts',
+                    'error': '候选含未清除的稿件标签或格式标记',
+                    'copy_artifacts': quality['copy_artifacts']}
         _check_images(quality, files, root, stamp)
         fingerprint = _fingerprint(stamp, evidence, files)
         base = root / 'desk' / '版面' / stamp
@@ -281,11 +285,33 @@ def _require_layout(folder: Path, fingerprint: str, page_ids: list[str], *, lega
         size = measure.get('px')
         if not isinstance(size, list) or len(size) != 2 or any(type(n) is not int or n <= 0 for n in size):
             raise ValueError(f'{pid.upper()} 的量尺尺寸无效')
-        failure = review.dimension_error(*size, scale)
-        if failure:
-            raise ValueError(f'{pid.upper()} {failure}')
-        if _hash((folder / name).read_bytes()) != measure.get('sha256'):
+        if legacy:
+            failure = review.dimension_error(*size, scale)
+            if failure:
+                raise ValueError(f'{pid.upper()} {failure}')
+        else:
+            import math
+            import prelayout_measure
+            if (result.get('paper_height_px') != prelayout_measure.PAPER_HEIGHT
+                    or size != [review.PAGE_W * scale, prelayout_measure.PAPER_HEIGHT * scale]):
+                raise ValueError(f'{pid.upper()} 校样纸张须为 912×1440px')
+            for field in ('natural_height_px', 'last_content_bottom_px'):
+                value = measure.get(field)
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f'{pid.upper()} 缺少有效自然高度或内容末端量尺')
+            if type(measure.get('artificial_height')) is not bool:
+                raise ValueError(f'{pid.upper()} 缺少自然排版撑高检查')
+            errors = prelayout_measure.paper_errors(measure)
+            if errors:
+                raise ValueError(f'{pid.upper()} ' + '；'.join(errors))
+        data = (folder / name).read_bytes()
+        if _hash(data) != measure.get('sha256'):
             raise ValueError(f'{pid.upper()} 校样图片与量尺回执不一致')
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(data)) as image:
+            if image.size != tuple(size):
+                raise ValueError(f'{pid.upper()} 校样图片实际尺寸与量尺回执不一致')
 
 
 def _require_final_review(path: Path | None, fingerprint: str, page_ids: list[str], figure_ids: set[str]) -> None:
@@ -415,8 +441,10 @@ def receipt_details(root: Path, stamp: str) -> dict:
                 raise ValueError(f'稿件 {sid} 尚未落盘；请写入 desk/稿件/{stamp}/{sid}.md 并重新拼版')
             import copywrite
             meta, body = copywrite.parse_front(path.read_text(encoding='utf-8-sig'))
+            import catalog
+            reader_body, _ = catalog.edit_reader_text(body)
             if (meta.get('id') != sid or meta.get('evidence_digest') != edition.story_digest(evidence[sid])
-                or _hash(re.sub(r'\s+', '', body).encode('utf-8')) != story['body_sha256']):
+                or _hash(re.sub(r'\s+', '', reader_body).encode('utf-8')) != story['body_sha256']):
                 raise ValueError(f'稿件 {sid} 与当前证据或成报正文不一致，请重新拼版并 review')
             refs = [{'url': next(src['url'] for src in evidence[sid]['sources'] if src['id'] == ref['source']),
                      'locator': ref['locator']} for fact in evidence[sid]['facts'] for ref in fact['refs']]
@@ -482,13 +510,14 @@ def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, ex
     if context['fingerprint'] != fingerprint:
         raise ValueError('候选已改变，请重新检查')
     details = context['stories' if kind == '核稿' else 'figures']
+    signed_anchors = {}
     if kind == '核稿':
         projected = any(isinstance(item, dict) and 'preflight_evidence_digest' in item for item in items.values())
         if projected:
             # The client marker is only a discriminator, never evidence.  Read
             # the signed local preflight and recheck the current article itself.
             import copy_review
-            copy_review.verify_projection(root, stamp, context, items)
+            signed_anchors = copy_review.verify_projection(root, stamp, context, items)
         else:
             # Historical, non-projected receipts retain their existing checks.
             import source_archive
@@ -516,7 +545,7 @@ def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, ex
         observations.append((item_id, observation))
         actual = details[item_id]
         anchor = actual['anchor' if kind == '核稿' else 'caption_anchor']
-        if anchor not in observation:
+        if anchor not in observation and not (item_id in signed_anchors and signed_anchors[item_id] in observation):
             raise ValueError(f'{kind} {item_id} 依据须引用实际正文或图注片段并说明检查结果')
         fields = ('page', 'draft_sha256') if kind == '核稿' else ('page', 'story_id', 'image_sha256')
         for key in fields:
@@ -533,7 +562,7 @@ def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, ex
                 or not re.search(r'允许|授权|许可|可使用|可转载|可复制|获准|公有领域|public domain|creative commons|\bcc[ -]by\b', rights, re.I)):
                 raise ValueError(f'核图 {item_id} 须写明允许本刊使用的具体条款；无法确认则标待核')
     anchors = {item['anchor' if kind == '核稿' else 'caption_anchor'] for item in details.values()}
-    _distinct(observations, expected | anchors, kind)
+    _distinct(observations, expected | anchors | set(signed_anchors.values()), kind)
 
 
 def _require_station_receipts(root: Path, stamp: str, fingerprint: str, stories: set[str],

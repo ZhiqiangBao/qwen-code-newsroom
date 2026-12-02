@@ -7,6 +7,7 @@ from pathlib import Path
 
 import copywrite
 import edition
+import catalog
 
 
 def _record_path(root: Path, stamp: str, sid: str) -> Path:
@@ -28,7 +29,9 @@ def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> di
     path = root / entry['path']
     data = path.read_bytes()
     meta, body = copywrite.parse_front(data.decode('utf-8-sig'))
-    anchor = re.sub(r'\s+', ' ', body).strip()[:12]
+    legacy_anchor = re.sub(r'\s+', ' ', body).strip()[:12]
+    clean_body, body_edits = catalog.edit_reader_text(body)
+    anchor = re.sub(r'\s+', ' ', clean_body).strip()[:12]
     if len(anchor) < 6:
         return {'id': sid, 'status': 'pending', 'reason': '正文缺少可核对的片段'}
     sources = {source['id']: source for source in story['sources']}
@@ -36,10 +39,25 @@ def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> di
             for fact in story['facts'] for ref in fact['refs']]
     current = {'id': sid, 'draft': entry['path'], 'draft_sha256': hashlib.sha256(data).hexdigest(),
                'evidence_digest': edition.story_digest(story), 'anchor': anchor, 'sources': refs}
+    if body_edits and legacy_anchor != anchor:
+        # The old anchor is reusable only if it contains a meaningful part of
+        # the same cleaned text, not merely a removed workflow label.
+        fragment = re.sub(r'^(?:\*\*|__)?\s*(?:正文开始|正文结束|正文|全文)\s*(?:\*\*|__)?\s*[:：]?\s*', '', legacy_anchor)
+        fragment, _ = catalog.edit_reader_text(fragment)
+        fragment = re.sub(r'\s+', ' ', fragment).strip()
+        if len(fragment) >= 6 and anchor.startswith(fragment):
+            current['legacy_anchor'] = legacy_anchor
+    artifacts = catalog.reader_copy_artifacts(clean_body)
+    for field in ('kicker', 'hed', 'deck', 'by'):
+        clean_field, _ = catalog.edit_reader_text(str(meta.get(field) or ''))
+        artifacts.extend({**item, 'field': field} for item in catalog.reader_copy_artifacts(clean_field))
+    if artifacts:
+        current.update(status='pending', reason='稿件含需判断的制作字段，请交编辑核对', reader_artifacts=artifacts)
+        return current
     path = _record_path(root, stamp, sid)
     try:
         record = json.loads(path.read_text(encoding='utf-8-sig'))
-        validate(record, stamp, current)
+        validate(record, stamp, current, allow_legacy_anchor=True)
         current['status'] = 'ready' if record['status'] == '通过' else 'pending'
         current['review_status'] = record['status']
         current['receipt'] = path.relative_to(root).as_posix()
@@ -58,9 +76,16 @@ def inputs(root: Path, stamp: str, sid: str = '', *, include_originals: bool = T
         raise ValueError('该稿不在当前入选阵容')
     ids = [sid] if sid else list(stories)
     rows = {key: _detail(root, stamp, key, stories, items) for key in ids}
+    if sid and include_originals and rows[sid].get('draft_sha256'):
+        data = (root / rows[sid]['draft']).read_bytes()
+        if hashlib.sha256(data).hexdigest() != rows[sid]['draft_sha256']:
+            raise ValueError('读取净文期间原稿已变化，请重新获取该稿')
+        meta, body = copywrite.parse_front(data.decode('utf-8-sig'))
+        rows[sid]['reader_text'] = catalog.edit_reader_text(body)[0].strip()
+        rows[sid]['reader_meta'] = {field: catalog.edit_reader_text(str(meta.get(field) or ''))[0]
+                                    for field in ('kicker', 'hed', 'deck', 'by')}
     eligible = [key for key in ids if sid or rows[key]['status'] != 'ready'] if include_originals else []
     if eligible:
-        import catalog
         import source_archive
         originals = source_archive.available_originals(root, stamp)
         for key in eligible:
@@ -81,7 +106,7 @@ def inputs(root: Path, stamp: str, sid: str = '', *, include_originals: bool = T
             'pending_ids': [key for key, row in rows.items() if row['status'] != 'ready']}
 
 
-def validate(record: dict, stamp: str, current: dict) -> None:
+def validate(record: dict, stamp: str, current: dict, *, allow_legacy_anchor: bool = False) -> None:
     import publish
     if not isinstance(record, dict) or record.get('date') != stamp or record.get('id') != current['id']:
         raise ValueError('预审稿号或日期不符')
@@ -91,14 +116,19 @@ def validate(record: dict, stamp: str, current: dict) -> None:
         raise ValueError('预审缺少实际核稿工位')
     if record.get('status') not in {'通过', '待核', '硬伤'}:
         raise ValueError('预审状态无效')
+    if record['status'] == '通过' and current.get('reader_artifacts'):
+        raise ValueError('稿件含需判断的制作字段，不能预审通过')
     if record['status'] != '通过':
         if not isinstance(record.get('basis'), str) or len(record['basis'].strip()) < 12:
             raise ValueError('待核或硬伤须说明具体问题和下一步')
         return
     basis = publish._detail(record.get('basis'), '预审依据')
-    if current['anchor'] not in basis:
+    anchors = [current['anchor']]
+    if allow_legacy_anchor and current.get('legacy_anchor'):
+        anchors.append(current['legacy_anchor'])
+    if not any(anchor in basis for anchor in anchors):
         raise ValueError('预审依据须引用该稿正文锚点')
-    publish._distinct([(current['id'], basis)], {current['id'], current['anchor']}, '稿件预审')
+    publish._distinct([(current['id'], basis)], {current['id'], *anchors}, '稿件预审')
     if {'url': record.get('source_url'), 'locator': record.get('source_locator')} not in current['sources']:
         raise ValueError('预审来源和定位不属于该稿证据')
 
@@ -115,6 +145,9 @@ def save(root: Path, stamp: str, record: dict) -> dict:
         validate(record, stamp, current)
         target = _record_path(root, stamp, sid)
         publish._atomic_write(target, (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    if record['status'] == '通过':
+        import print_copy
+        print_copy.write(root, stamp, sid, edition.load_evidence(root, stamp)[sid])
     return {'ok': True, 'date': stamp, 'id': sid, 'status': record['status'], 'path': target.relative_to(root).as_posix()}
 
 
@@ -160,7 +193,13 @@ def _article_projection(document: str) -> dict:
     return parser.result()
 
 
-def verify_projection(root: Path, stamp: str, context: dict, items: dict) -> None:
+def _expected_print_text(root: Path, stamp: str, sid: str, story: dict) -> dict:
+    import print_copy
+    package = print_copy.read(root, stamp, sid, story)
+    return _article_projection(copywrite.render_article(package['meta'], package['paragraphs'], package))[sid]
+
+
+def verify_projection(root: Path, stamp: str, context: dict, items: dict) -> dict:
     """Recheck every projected vote against the local, current signed preflight."""
     root = Path(root).resolve()
     source = inputs(root, stamp, include_originals=False)
@@ -169,10 +208,11 @@ def verify_projection(root: Path, stamp: str, context: dict, items: dict) -> Non
     document = (root / 'desk' / '版面' / stamp / '候选' / 'index.html').read_text(encoding='utf-8')
     projections = _article_projection(document)
     stories = edition.load_evidence(root, stamp)
+    signed_anchors = {}
     for sid, current in source['drafts'].items():
         actual = context['stories'][sid]
         local = json.loads(_record_path(root, stamp, sid).read_text(encoding='utf-8-sig'))
-        validate(local, stamp, current)
+        validate(local, stamp, current, allow_legacy_anchor=True)
         if local['status'] != '通过':
             raise ValueError(f'稿件 {sid} 的预审未通过')
         item = items[sid]
@@ -182,11 +222,12 @@ def verify_projection(root: Path, stamp: str, context: dict, items: dict) -> Non
                     'preflight_evidence_digest': current['evidence_digest']}
         if not isinstance(item, dict) or any(item.get(key) != value for key, value in required.items()):
             raise ValueError(f'稿件 {sid} 的投影回执与实际预审不一致')
-        meta, body = copywrite.parse_front((root / current['draft']).read_text(encoding='utf-8-sig'))
-        expected = _article_projection(copywrite.render_article(meta, body, stories[sid])).get(sid)
+        expected = _expected_print_text(root, stamp, sid, stories[sid])
         if (expected is None or projections.get(sid) != expected or
                 actual['draft_sha256'] != current['draft_sha256'] or actual['anchor'] != current['anchor']):
             raise ValueError(f'成报稿件 {sid} 的标题、正文、表格或出处与预审稿不一致')
+        signed_anchors[sid] = current.get('legacy_anchor') or current['anchor']
+    return signed_anchors
 
 
 def project(root: Path, stamp: str) -> dict:
@@ -205,14 +246,13 @@ def project(root: Path, stamp: str) -> dict:
     stories = edition.load_evidence(root, stamp)
     for sid, current in source['drafts'].items():
         actual = context['stories'][sid]
-        meta, body = copywrite.parse_front((root / current['draft']).read_text(encoding='utf-8-sig'))
-        expected = _article_projection(copywrite.render_article(meta, body, stories[sid])).get(sid)
+        expected = _expected_print_text(root, stamp, sid, stories[sid])
         if expected is None or projections.get(sid) != expected:
             raise ValueError(f'成报稿件 {sid} 的标题、正文、表格或出处与预审稿不一致')
         if actual['draft_sha256'] != current['draft_sha256'] or actual['anchor'] != current['anchor']:
             raise ValueError(f'成报稿件 {sid} 与预审正文不一致')
         record = json.loads(_record_path(root, stamp, sid).read_text(encoding='utf-8-sig'))
-        validate(record, stamp, current)
+        validate(record, stamp, current, allow_legacy_anchor=True)
         items[sid] = {'status': '通过', 'page': actual['page'], 'draft_sha256': current['draft_sha256'],
                       'source_url': record['source_url'], 'source_locator': record['source_locator'],
                       'basis': record['basis'], 'reviewer': record['reviewer'],

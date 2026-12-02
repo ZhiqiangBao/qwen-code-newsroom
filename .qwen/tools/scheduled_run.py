@@ -663,13 +663,16 @@ def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: fl
         code, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", stage, "--date", stamp],
                                journal, name, remaining)
         result = last_record(out)
-        if stage == "compose" and not code and result.get("ok") is True:
+        if stage == "compose" and result.get("html"):
             import draft_proof
             try:
                 journal.record("compose", reading_proof=draft_proof.save(ROOT, stamp))
             except (OSError, ValueError) as exc:
                 journal.record("compose", reading_proof_error=str(exc))
         if code or result.get("ok") is not True:
+            artifacts = result.get("copy_artifacts") or result.get("issue", {}).get("copy_artifacts")
+            if artifacts:
+                return "makeup", "按已审结构化净稿重新组版，复核这些见报段落：" + json.dumps(artifacts, ensure_ascii=False)
             problems = [result.get("error"), *result.get("errors", []), *result.get("issue", {}).get("errors", [])]
             details = [str(problem) for problem in problems if problem]
             if not details:
@@ -1026,6 +1029,32 @@ def editorial_inputs(stamp: str) -> dict[str, str]:
             for path in paths if path.is_file()}
 
 
+def _ready_copy_review(stamp: str) -> tuple[str, str] | None:
+    """Return review work for written drafts only; never send originals in prompts."""
+    import copy_review
+    report = copy_review.inputs(ROOT, stamp, include_originals=False)
+    rows = report.get("drafts") or {}
+    pending = [sid for sid in (report.get("pending_ids") or [])
+               if isinstance(rows.get(sid), dict) and rows[sid].get("draft_sha256")]
+    unchecked = [sid for sid in pending if rows[sid].get("review_status") not in {"待核", "硬伤"}]
+    if unchecked:
+        return "copy_preflight", json.dumps({"pending_ids": unchecked[:6]}, ensure_ascii=False)
+    if pending:
+        batch = pending[:6]
+        return "copy_revision", json.dumps({"pending_ids": batch,
+            "feedback": {sid: str(rows[sid].get("reason") or "")[:500] for sid in batch}}, ensure_ascii=False)
+    return None
+
+
+def _unreviewed_copy_versions(stamp: str) -> set[tuple[str, str]]:
+    import copy_review
+    report = copy_review.inputs(ROOT, stamp, include_originals=False)
+    rows = report.get("drafts") or {}
+    return {(sid, rows[sid]["draft_sha256"]) for sid in report.get("pending_ids") or []
+            if isinstance(rows.get(sid), dict) and rows[sid].get("draft_sha256")
+            and rows[sid].get("review_status") not in {"待核", "硬伤"}}
+
+
 def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float) -> tuple[dict, str, str]:
     """Use the first failing production check to route the next editorial turn."""
     transaction = ROOT / "schedule" / stamp / "revision" / "transaction.json"
@@ -1040,12 +1069,29 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
     import copywrite
     with copywrite._copy_lock(ROOT, stamp) as acquired:
         if not acquired:
+            # Existing atomic drafts can be reviewed while a different story is writing.
+            # Revisions still wait for the writer lock; the review itself revalidates hashes.
+            try:
+                work = _ready_copy_review(stamp)
+                if work and work[0] == "copy_preflight":
+                    return {}, *work
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
             return {}, "copy_busy", "当前写稿工位仍持有锁；保留已落盘状态，等待原工位结束后重查。"
     result = publish.final_status(ROOT, stamp)
     if result.get("ok"):
         return result, "delivery", ""
     if not (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
         return {}, "select", "从本期已归档资料选题、核实原件，保存入选证据表。"
+    review_error = ""
+    try:
+        work = _ready_copy_review(stamp)
+        if work:
+            return {}, *work
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        # No review is dispatched without an identifiable, already-written draft.
+        review_error = str(exc)
+        journal.record("copy_preflight", copy_preflight_error=review_error)
     try:
         packed = copywrite.pack(ROOT, stamp)
     except (OSError, ValueError) as exc:
@@ -1068,22 +1114,8 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
     if quality.get("ok") is not True:
         summary = {key: quality.get(key) for key in ("errors", "pending_ids", "action")}
         return {}, "copy", "按 pack 的缺口仅处理对应稿件，补证或换题后复验。\n" + json.dumps(summary, ensure_ascii=False)
-    try:
-        import copy_review
-        preflight_rows = copy_review.inputs(ROOT, stamp)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        return {}, "copy_preflight", "逐稿预审状态无法读取：" + str(exc)
-    pending = preflight_rows.get("pending_ids") or []
-    rows = preflight_rows.get("drafts") or {}
-    unchecked = [sid for sid in pending if (rows.get(sid) or {}).get("review_status") not in {"待核", "硬伤"}]
-    if unchecked:
-        batch = unchecked[:6]
-        return {}, "copy_preflight", json.dumps({"pending_ids": batch}, ensure_ascii=False)
-    if pending:
-        batch = pending[:6]
-        return {}, "copy_revision", json.dumps({"pending_ids": batch,
-                   "feedback": {sid: str(rows[sid].get("reason") or "")[:500]
-                                for sid in batch if sid in rows}}, ensure_ascii=False)
+    if review_error:
+        return {}, "copy_repair", "逐稿预审状态无法读取，请先核查：" + review_error
     pagination = page_work.plan(ROOT, stamp, packed)
     if not pagination["ok"]:
         return {}, "rebudget", json.dumps({"actions": pagination["actions"],
@@ -1185,6 +1217,10 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
                 return candidate_check(journal, stamp, attempt, deadline)
             threading.Event().wait(min(5, max(0, deadline - time.monotonic() - 70)))
             continue
+        if any(item.get("ok") is True for item in result.get("items", []) if isinstance(item, dict)):
+            checked = candidate_check(journal, stamp, attempt, deadline)
+            if checked[1] in {"copy_preflight", "copy_revision"} or checked[0].get("ok"):
+                return checked
         if result.get("recovery", {}).get("open_slots"):
             return candidate_check(journal, stamp, attempt, deadline)
         if result.get("continue") is True:
@@ -1205,7 +1241,7 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
 
 
 def work_other_desks(stamp: str, deadline: float, stop: threading.Event,
-                     hard_deadline: float | None = None):
+                     hard_deadline: float | None = None, continue_copy: bool = False):
     """Proceed with unaffected assignments while the editor fills an open slot."""
     import api
     import copywrite
@@ -1218,10 +1254,14 @@ def work_other_desks(stamp: str, deadline: float, stop: threading.Event,
         while not stop.is_set() and deadline - time.monotonic() >= 70:
             state = lineup_recovery.status(ROOT, stamp)
             if not state["open_slots"]:
-                break
-            preview = page_work.save(ROOT, stamp, copywrite.pack(ROOT, stamp), state)
-            step += 1
-            journal.record("other_desks", page_work=preview["path"], copy_step=step)
+                if not continue_copy or copywrite.pack(ROOT, stamp).get("quality", {}).get("ok"):
+                    break
+                step += 1
+                journal.record("other_desks", copy_step=step)
+            else:
+                preview = page_work.save(ROOT, stamp, copywrite.pack(ROOT, stamp), state)
+                step += 1
+                journal.record("other_desks", page_work=preview["path"], copy_step=step)
             reserve_id = next((row["id"] for row in state["reserve_details"]
                                if row.get("needs_copy_for") and row["id"] not in offered), None)
             if reserve_id:
@@ -1521,7 +1561,8 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
         if stage == "copy_preflight":
             prompt = (f"你是《星期时报》{stamp} 的独立逐稿核稿协调员。仅处理下列未通过预审的稿件：{reason}。"
                       "对不同 ID 可并行交独立核稿工位；逐稿调用 review_inputs(group='drafts',id=稿号)，"
-                      "打开实际正文及该稿已存来源，逐项核对并用 put(kind='稿件预审') 保存真实回执，"
+                      "读取 rules/prose.md，通读编辑净稿，检查重复、歧义、套话及事实，打开该稿已存来源。"
+                      "可确定的格式残留由文字编辑工具清理。用 put(kind='稿件预审') 保存真实回执，"
                       "写明实际正文锚点、来源定位和具体依据；有问题如实标待核或硬伤，不得编造通过。"
                       "保留其他稿件的有效回执。完成后交调度器决定下一步。")
         elif stage == "copy_revision":
@@ -1529,7 +1570,9 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                       "先读取对应 ID 的 review_inputs(group='drafts')，保留原稿哈希和具体退回依据，"
                       "对每稿调用 select 的 revise_story，传该稿当前 evidence_digest 和完整当前 story；"
                       "正式修订服务负责把原文与意见交回原写手。只修退回稿，不修改其他稿或制造事实。"
-                      "修回后交独立核稿重新检查该稿；写手服务不可用或截断不是稿件不合格。")
+                      "修回后交独立核稿重新检查该稿；写手服务不可用或截断不是稿件不合格。"
+                      "若返回 copy_in_progress，说明另一稿正在写作，保留退修并在原工位结束后重试；"
+                      "不得把占锁视为退修失败或启动并发写稿。")
         elif stage == "reserve":
             prompt = (f"你是《星期时报》{stamp} 的备稿编辑。正式撤稿已经生效，当前待补版位：{reason}。"
                       "先看 pack.page_work.budget_advice 的当前版位、采访线与缺口，再查本期各线 feed。"
@@ -1569,7 +1612,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
         if stage == "makeup":
             prompt += ("\n本轮只处理版式和图片：重新 pack，核对各版稿号及图位，使用正式 put 提交完整 pages 和 figures；"
                        "修正缺图、图片无法访问或图文搭配不合格的问题，不要改稿或发布。"
-                       "按 rules/处理策略.md 的版面退修，对所有退回版结合量尺先处理严重问题；轻微超限可先试 pages[].spacing=compact 并复验，"
+                       "先读 rules/visual.md 的排版手册，按逐版实测对照其中的症状表及 rules/处理策略.md；轻微超限可先试 pages[].spacing=compact 并复验，"
                        "严重超限或大图失衡须移稿、调图或拆版，不用压缩掩盖问题；"
                        "必要缩编交正式修订工位，短版只补已审短讯或合规相关配图。只动受影响版，"
                        "保留稿件全文及可读字号；没有正式稿件时不得声称修好。"
@@ -1594,13 +1637,18 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
             has_open_slots = bool(lineup_recovery.status(ROOT, stamp).get("open_slots"))
         except (OSError, ValueError, KeyError, TypeError):
             has_open_slots = False
-        if has_open_slots:
+        if has_open_slots or stage in {"copy_preflight", "copy_revision"}:
             partner = threading.Thread(target=work_other_desks,
-                                       args=(stamp, deadline, stop, hard_deadline), daemon=True)
+                                       args=(stamp, deadline, stop, hard_deadline,
+                                             stage in {"copy_preflight", "copy_revision"}), daemon=True)
             partner.start()
 
         starting_slots = _open_slot_signature(stamp)
         starting_source = _completed_source_identity(stamp)
+        try:
+            starting_drafts = _unreviewed_copy_versions(stamp) if stage == "copy_preflight" else set()
+        except (OSError, ValueError, KeyError, TypeError):
+            starting_drafts = set()
         handoff_signal = {}
 
         def safe_handoff() -> bool:
@@ -1611,6 +1659,9 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                 source_identity = _completed_source_identity(stamp)
                 if source_identity and source_identity != starting_source:
                     handoff_signal["reason"] = "source_check_completed"
+                    return True
+                if stage == "copy_preflight" and _unreviewed_copy_versions(stamp) - starting_drafts:
+                    handoff_signal["reason"] = "new_draft_ready"
                     return True
             except (OSError, ValueError, KeyError, TypeError):
                 return False
@@ -1720,7 +1771,12 @@ def review_reading_proof(journal: Journal, stamp: str, current: dict) -> dict | 
     with layout_lock(stamp):
         raw = source.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
-        version = hashlib.sha256(Path(review.__file__).read_bytes()).hexdigest()
+        import catalog
+        import issue_quality
+        import layout_gaps
+        import prelayout_measure
+        version = hashlib.sha256(b"".join(Path(module.__file__).read_bytes()
+                                          for module in (review, issue_quality, catalog, layout_gaps, prelayout_measure))).hexdigest()
         text = raw.decode("utf-8-sig")
         # Only reuse a self-contained proof; mutable linked assets require re-rendering.
         images = re.findall(r"<img\b[^>]*\bsrc=[\"']([^\"']+)", text, re.I)
@@ -1824,7 +1880,7 @@ def layout_only(args, journal: Journal, stamp: str, deadline: float) -> dict:
         if remaining < 60:
             raise FailedRun("时间不足以安全启动版面工位：" + reason)
         prompt = (f"你是《星期时报》{stamp} 排版与图片编辑。正式校验反馈：{reason}。"
-                  "先 pack，使用现有稿件、已有预排 pages 和合格配图；只修正受影响的版式或图位，"
+                  "先读 rules/visual.md 的排版手册，再用 pack 取现有稿件、已有预排 pages 和合格配图；只修正受影响的版式或图位，"
                   "以正式 put 提交 pages 和 figures。不得选择、编写、修改稿件或发布。"
                   "随后由调度器执行 compose、prepare 和 review。")
         with layout_lock(stamp):

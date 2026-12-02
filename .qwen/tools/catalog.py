@@ -54,6 +54,83 @@ def load(root: Path | None = None) -> dict:
     return json.loads((base / "desk" / "feeds.json").read_text(encoding="utf-8"))
 
 
+def reader_copy_artifacts(text: str) -> list[dict]:
+    """Find visible workflow labels and unrendered markup in reader-facing text.
+
+    The input keeps paragraph/line boundaries. Findings are diagnostic only;
+    callers decide how to request a revision without rewriting the original.
+    """
+    findings = []
+    example_pending = False
+    in_example = False
+    for number, line in enumerate((text or "").splitlines(), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # A labelled example may span the immediately following line or fence.
+        if in_example:
+            if stripped.startswith("```"):
+                in_example = False
+            continue
+        if example_pending:
+            example_pending = False
+            in_example = stripped.startswith("```")
+            continue
+        unwrapped = re.sub(r"^(?:#{1,6}\s*)?(?:\*\*|__)?\s*", "", stripped)
+        unwrapped = re.sub(r"\s*(?:\*\*|__)$", "", unwrapped).strip()
+        label = re.fullmatch(r"(?:正文|全文|正文开始|正文结束|写作说明|编辑备注)\s*[:：]?", unwrapped)
+        field = re.match(r"^(?:标题|导语|写作说明|编辑备注|正文开始|正文结束)\s*[:：]\s*\S", unwrapped)
+        frontmatter = re.match(r"(?i)^(?:id|line|kind|kicker|hed|deck|by|via|source|evidence_digest|chars)\s*:\s*\S", unwrapped)
+        if label or field or frontmatter:
+            findings.append({"code": "body_label", "text": stripped[:160], "line": number})
+            continue
+        if re.search(r"(?i)markdown.{0,16}(?:教程|语法|写法|示例|标记|格式)|(?:教程|语法|写法|示例|标记|格式).{0,16}markdown|(?:代码|语法|格式|标记|教程).{0,12}(?:示例|语法|教程|写法|标记)|(?:示例|教程).{0,12}(?:代码|语法|格式)", stripped):
+            example_pending = bool(re.search(r"[:：]$", stripped))
+            continue
+        # Only unambiguous formatting delimiters are flagged. Markdown links,
+        # literal hashes, underscores, plus signs and factual numbers survive.
+        raw = (re.search(r"(?<!\*)\*\*\S(?:.*?\S)?\*\*(?!\*)", stripped)
+               or re.search(r"(?<![\w_])__\S(?:.*?\S)?__(?![\w_])", stripped)
+               or re.search(r"(?<!`)`[^`\n]+`(?!`)", stripped)
+               or re.match(r"^#{1,6}\s+\S", stripped)
+               or re.match(r"^\s*```(?:[A-Za-z0-9_-]+)?\s*$", line))
+        if raw:
+            findings.append({"code": "raw_markdown", "text": stripped[:160], "line": number})
+    return findings
+
+
+def edit_reader_text(text: str) -> tuple[str, list[dict]]:
+    """Make unambiguous presentation-only edits without changing the source text."""
+    text = text or ""
+    flagged = {item['line']: item for item in reader_copy_artifacts(text)}
+    output, edits = [], []
+    for number, line in enumerate(text.splitlines(keepends=True), 1):
+        item = flagged.get(number)
+        if not item:
+            output.append(line)
+            continue
+        content = line.rstrip('\r\n')
+        ending = line[len(content):]
+        raw = content.strip()
+        unwrapped = re.sub(r"^#{1,6}\s*", "", raw)
+        unwrapped = re.sub(r"\*\*|__", "", unwrapped).strip()
+        if re.fullmatch(r"(?:正文|全文|正文开始|正文结束)\s*[:：]?", unwrapped):
+            edited = ''
+        elif item['code'] == 'raw_markdown' and not raw.startswith('```'):
+            edited = re.sub(r"^(\s*)#{1,6}\s+", r"\1", content)
+            edited = re.sub(r"(?<!\*)\*\*(\S(?:.*?\S)?)\*\*(?!\*)", r"\1", edited)
+            edited = re.sub(r"(?<![\w_])__(\S(?:.*?\S)?)__(?![\w_])", r"\1", edited)
+            edited = re.sub(r"(?<!`)`([^`\n]+)`(?!`)", r"\1", edited)
+        else:
+            output.append(line)
+            continue
+        if edited != content:
+            edits.append({"line": number, "code": item['code'], "before": content, "after": edited})
+        if edited:
+            output.append(edited + ending)
+    return ''.join(output), edits
+
+
 def window(stamp: str) -> tuple[str, str]:
     end = date.fromisoformat(stamp)
     start = end - timedelta(days=7)

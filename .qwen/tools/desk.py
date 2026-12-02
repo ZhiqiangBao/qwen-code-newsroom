@@ -922,9 +922,26 @@ def cmd_pack(args) -> dict:
 
 def cmd_compose(args) -> dict:
     import copywrite
+    import prelayout_measure
 
-    edition.require_current_layout(Path(args.root), _stamp(args.date))
-    return copywrite.compose(Path(args.root), _stamp(args.date))
+    root, stamp = Path(args.root), _stamp(args.date)
+    edition.require_current_layout(root, stamp)
+    result = copywrite.compose(root, stamp)
+    if not result.get("ok"):
+        return result
+    prelayout = prelayout_measure.measure(root / result["html"])
+    result["prelayout"] = prelayout
+    if not prelayout.get("ok"):
+        result.update(ok=False, error="初排量尺未完成：" + str(prelayout.get("error") or "图片未加载"))
+        return result
+    feedback = [{"id": page["id"], "errors": page["paper_errors"],
+                 "natural_height_px": page["natural_height_px"], "remaining_lines": page["remaining_lines"],
+                 "figures": page["figures"]} for page in prelayout["pages"] if page["paper_errors"]]
+    if feedback:
+        result.update(ok=False, error="初排发现纸高不合格，须调整版面后重新 compose",
+                      errors=[f"{page['id']}: {error}" for page in feedback for error in page["errors"]],
+                      page_feedback=feedback)
+    return result
 
 
 def cmd_select(args) -> dict:

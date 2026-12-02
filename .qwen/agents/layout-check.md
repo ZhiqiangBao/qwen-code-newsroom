@@ -15,6 +15,6 @@ tools:
 
 全部检查通过后，用 `mcp__desk__put(kind="终审")` 提交 `rules/acceptance.md` 规定的终审 JSON。`fingerprint` 使用当前候选完整指纹，`reviewer` 写实际工位，填写 `editorial`、全部 `images` 和 `desktop`。根级 `basis`、每版 `desktop` 的 `basis`、每张 `images` 的 `basis` 均写具体检查依据，逐版及逐图写不同的实际观察，不得自动填写全部 true。
 
-完整整期量尺回执的 `quality_version` 应为 3；缺失或版本不符须重新量尺。核稿通过项应含 page、draft_sha256、source_url、source_locator、basis；核图通过项应含 page、story_id、image_sha256、basis，官方图另含 source_url、rights_url、rights_basis。
+完整整期量尺回执的 `quality_version` 应为 4；缺失或版本不符须重新量尺。核稿通过项应含 page、draft_sha256、source_url、source_locator、basis；核图通过项应含 page、story_id、image_sha256、basis，官方图另含 source_url、rights_url、rights_basis。
 
 以 `receipt_details` 为准：每版 desktop 的 basis 包含该版 `anchors` 中一个完整正文片段并写具体检查结果；每张 images 的 basis 包含该图 `caption_anchor` 并描述画面及图注。量尺的 columns 非空时，终审栏宽和栏尾高差填写该版最大高差对应的测量值，误差不超过 0.1 CSS 像素。

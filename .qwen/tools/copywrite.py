@@ -43,7 +43,10 @@ def _body_quality(story: dict, body: str, target: int | None = None) -> dict:
         errors.append(f"正文 {chars} 字，不足 {minimum} 字")
     if story["kind"] in {"分析", "深挖"} and goal >= 2500 and han < 2500:
         errors.append(f"重稿正文 {han} 个汉字，不足 2500 个汉字")
-    return {"ok": not errors, "body_chars": chars, "han": han, "target": goal, "errors": errors}
+    artifacts = catalog.reader_copy_artifacts(body)
+    errors.extend(f"第 {item['line']} 行含{'正文标签' if item['code'] == 'body_label' else '未渲染标记'}：{item['text']}" for item in artifacts)
+    return {"ok": not errors, "body_chars": chars, "han": han, "target": goal, "errors": errors,
+            "reader_artifacts": artifacts}
 
 
 def _evidence_status(story: dict) -> dict:
@@ -87,16 +90,8 @@ FRONT_LEAK = re.compile(r"^(kicker|hed|deck|by)\s*:", re.I)
 
 
 def clean_copy_body(body: str) -> str:
-    """Drop leaked YAML keys the model printed into the body."""
-    lines = (body or "").splitlines()
-    i = 0
-    while i < len(lines):
-        s = lines[i].strip()
-        if not s or s == "---" or FRONT_LEAK.match(s):
-            i += 1
-            continue
-        break
-    return "\n".join(lines[i:]).strip()
+    """Return a reader-safe view while retaining the source file unchanged."""
+    return catalog.edit_reader_text(body or "")[0].strip()
 
 
 def _normalize_model_text(text: str) -> str:
@@ -287,6 +282,15 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
             return {"ok": True, "id": slug, "skipped": True, "quality": row,
                     "path": f"desk/稿件/{stamp}/{slug}.md",
                     "action": "重稿职责已交其他合格成稿，本分析保留为常规稿。"}
+        existing_path = root / "desk" / "稿件" / stamp / f"{slug}.md"
+        if row.get("ok") and existing_path.is_file():
+            existing_meta, existing_body = parse_front(existing_path.read_text(encoding="utf-8-sig"))
+            _, body_edits = catalog.edit_reader_text(existing_body)
+            field_edits = [edit for field in ("kicker", "hed", "deck", "by")
+                           for edit in catalog.edit_reader_text(str(existing_meta.get(field) or ""))[1]]
+            if body_edits or field_edits:
+                return {"ok": True, "id": slug, "path": existing_path.relative_to(root).as_posix(),
+                        "unchanged": True, "edited_view": True}
         failure_dir = root / "desk" / "稿件" / stamp / ".copy-failures"
         state_path = failure_dir / f"{slug}.assignment.json"
         service_path = failure_dir / "service.json"
@@ -304,6 +308,10 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
             if prior_volume.get("result") == "needs_evidence":
                 legacy = {**prior_volume, "error": "先前扩稿未达到约稿"}
         return_path = failure_dir / f"{slug}.return.json"
+        if row.get("reader_artifacts") and not state.get("revision_failed") and not return_path.exists():
+            # A newly detected defect on an extant draft needs an actual return,
+            # not the ambiguous state of a prior unrelated attempt.
+            state, legacy = {}, {}
         if state.get("status") == "in_flight" and return_path.is_file():
             state = {}
         elif state.get("status") == "in_flight":
@@ -648,15 +656,22 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                     "finish_reason": "length", "usage": result.get("usage") or {}, "route_key": result.get("route_key") or "",
                     "evidence": _evidence_status(story),
                     "action": "核查模型允许的输出与上下文上限，调整写稿预算后再试；" + _advice(story)})
-        text = _normalize_model_text(result.get("text") or "")
+        original_output = result.get("text") or ""
+        text = _normalize_model_text(original_output)
         meta, body = parse_front(text)
-        body = clean_copy_body(body)
-        # A model may return the already assigned title as a Markdown heading
-        # instead of frontmatter. Do not print it a second time in the body.
+        original_body = body
+        title_edits = []
+        # Remove only the heading that duplicates the already assigned title.
         if not meta.get("hed"):
             heading = re.match(r"^#{1,2}\s+([^\n]+)\n+", body)
             if heading and heading.group(1).strip() == title.strip():
+                title_edits.append({"line": 1, "code": "duplicate_title", "before": heading.group(0).strip(), "after": ""})
                 body = body[heading.end():].strip()
+        body, reader_edits = catalog.edit_reader_text(body)
+        reader_edits = title_edits + reader_edits
+        body = body.strip()
+        field_edits = [{**item, "field": key} for key in ("kicker", "hed", "deck", "by")
+                       for item in catalog.edit_reader_text(str(meta.get(key) or ""))[1]]
         before_markers = _output_markers(body)
         body, local_edits = _edit_fact_transitions(body, story)
         if local_edits:
@@ -674,6 +689,9 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                            title if not meta.get("hed") else ""])
         if edition.INTERNAL.search(public) or COT_RE.search(public):
             issues.append("混入内部文字或写作过程")
+        for field in ("kicker", "hed", "deck", "by"):
+            for item in catalog.reader_copy_artifacts(catalog.edit_reader_text(str(meta.get(field) or ""))[0]):
+                issues.append(f"{field} 含未渲染标记：{item['text']}")
         if kind in {"分析", "深挖"} and len(re.split(r"\n\s*\n", body.strip())) < 3:
             issues.append("请用不同段落交代变化、证据与尚不能确认的部分")
         quality = _body_quality(story, body, target)
@@ -716,7 +734,8 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                          "text": text, "issues": issues, "route_key": primary}, ensure_ascii=False))
         result = return_to_writer(text, issues, primary)
     def field(value: str) -> str:
-        return re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+        cleaned, _ = catalog.edit_reader_text(str(value or ""))
+        return re.sub(r"[\r\n]+", " ", cleaned).strip()
     hed = field(meta.get("hed") or title)
     kicker = field(meta.get("kicker") or "")
     deck = field(meta.get("deck") or "")
@@ -727,6 +746,12 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
           f"kicker: {kicker}\nhed: {hed}\ndeck: {deck}\nby: {by}\n"
           f"via: {via}\nsource: {field(source_path)}\nevidence_digest: {edition.story_digest(original_story)}\n"
           f"chars: {n}\n---\n\n{body.strip()}\n")
+    if return_path and (reader_edits or field_edits):
+        # Keep one bounded copy of the pre-edit body, never prompts or model reasoning.
+        original_hash = hashlib.sha256(original_body.encode("utf-8")).hexdigest()
+        archive = return_path.parent / f"{slug}.reader-original.json"
+        _atomic_text(archive, json.dumps({"id": slug, "original_sha256": original_hash,
+                     "original_body": original_body, "edits": reader_edits + field_edits}, ensure_ascii=False))
     return finish({"ok": True, "id": slug, "draft": md, "hed": hed, "line": line,
             "kind": kind, "chars": n, "target": target, "via": via, "quality": quality,
             "route_key": result.get("route_key") or ""})
@@ -901,14 +926,57 @@ def _write_copy(
         return {"ok": False, "error": str(exc)}
     if not story:
         return {"ok": False, "error": "稿件不在已选证据中", "id": slug}
+    path = root / "desk" / "稿件" / stamp / f"{slug}.md"
+    return_path = root / "desk" / "稿件" / stamp / ".copy-failures" / f"{slug}.return.json"
+    prior_bytes = path.read_bytes() if path.is_file() else None
+    if prior_bytes is not None:
+        prior_meta, prior_body = parse_front(prior_bytes.decode("utf-8-sig"))
+        if (prior_meta.get("id") == slug and prior_meta.get("kind") == story["kind"]
+                and prior_meta.get("evidence_digest") == edition.story_digest(story)):
+            cleaned_body, body_edits = catalog.edit_reader_text(prior_body)
+            artifacts = catalog.reader_copy_artifacts(cleaned_body)
+            metadata_edits = []
+            for field in ("kicker", "hed", "deck", "by"):
+                cleaned, changes = catalog.edit_reader_text(str(prior_meta.get(field) or ""))
+                metadata_edits.extend(changes)
+                artifacts.extend({**item, "field": field} for item in catalog.reader_copy_artifacts(cleaned))
+            if (body_edits or metadata_edits) and not artifacts and _body_quality(story, cleaned_body)["ok"]:
+                return {"ok": True, "id": slug, "path": str(path.relative_to(root)).replace("\\", "/"),
+                        "unchanged": True, "edited_view": True}
+
+            if artifacts:
+                prior_hash = hashlib.sha256(prior_bytes).hexdigest()
+                if return_path.is_file():
+                    try:
+                        existing = json.loads(return_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        existing = {}
+                    if existing.get("original_draft_sha256") != prior_hash:
+                        return {"ok": False, "id": slug, "code": "obsolete", "error": "退修记录与当前原稿不一致，请先核对"}
+                else:
+                    role = "analysis" if story["kind"] == "分析" else "ordinary"
+                    try:
+                        route = api.route_for_tag(role, prior_meta.get("via") or "")
+                        if route not in api.eligible_routes(role):
+                            route = ""
+                    except (OSError, ValueError, TypeError):
+                        route = ""
+                    if not route:
+                        return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "旧稿有可见标记，无法确认原写手，保留原稿待核"}
+                    issues = [f"{item.get('field') or '正文'}第 {item['line']} 行：{item['text']}" for item in artifacts]
+                    _atomic_text(return_path, json.dumps({"evidence_digest": edition.story_digest(story),
+                                 "text": prior_bytes.decode("utf-8-sig"), "issues": issues, "route_key": route,
+                                 "original_draft_sha256": prior_hash}, ensure_ascii=False))
     result = _draft_story(root, story, chars=chars, minimum_chars=minimum_chars,
-                          recovery=recovery, exclude_routes=exclude_routes,
-                          return_path=root / "desk" / "稿件" / stamp / ".copy-failures" / f"{slug}.return.json")
+                          recovery=recovery, exclude_routes=exclude_routes, return_path=return_path)
     if not result.get("ok"):
         _save_writer_receipt(root, stamp, slug, result)
         return result
-    path = root / "desk" / "稿件" / stamp / f"{slug}.md"
     with edition.assignment_lock(root, stamp):
+        if prior_bytes is not None and (not path.is_file() or path.read_bytes() != prior_bytes):
+            return {"ok": False, "id": slug, "code": "obsolete", "error": "退修期间原稿已变化，保留现有稿件"}
+        if prior_bytes is None and path.exists():
+            return {"ok": False, "id": slug, "code": "obsolete", "error": "写稿期间已有稿件落盘，保留现有稿件"}
         try:
             latest = edition.load_evidence(root, stamp).get(slug)
         except (ValueError, OSError):
@@ -952,8 +1020,10 @@ def _packed_items(root: Path, stamp: str, stories: dict) -> list:
                 "path": str(path.relative_to(root)).replace("\\", "/"),
                 "source": (meta.get("source") or "").replace("\\", "/").strip(),
                 "line": meta.get("line") or "", "kind": kind, "role": kind,
-                "hed": meta.get("hed") or path.stem, "kicker": meta.get("kicker") or "",
-                "deck": meta.get("deck") or "", "by": meta.get("by") or "",
+                "hed": catalog.edit_reader_text(meta.get("hed") or path.stem)[0],
+                "kicker": catalog.edit_reader_text(meta.get("kicker") or "")[0],
+                "deck": catalog.edit_reader_text(meta.get("deck") or "")[0],
+                "by": catalog.edit_reader_text(meta.get("by") or "")[0],
                 "chars": count_chars(body),
                 "n_para": len([p for p in re.split(r"\n\s*\n", body) if p.strip()]),
                 "n_flash": catalog.flash_n(body) if kind == "快讯" else 0, "pic": "",
@@ -971,9 +1041,12 @@ def pack(root: Path, stamp: str) -> dict:
     folder = root / "desk" / "稿件" / stamp
     stories = edition.load_evidence(root, stamp)
     items = _packed_items(root, stamp, stories)
-    out = {"ok": True, "date": stamp, "n": len(items), "items": items,
-           "total_chars": sum(i["chars"] for i in items), "path": f"desk/稿件/{stamp}/目录.json"}
-    out["quality"] = _edition_quality(root, stories, items)
+    quality = _edition_quality(root, stories, items)
+    blocked = {row["id"] for row in quality["items"] if row.get("reader_artifacts")}
+    eligible = [item for item in items if item["id"] not in blocked]
+    out = {"ok": True, "date": stamp, "n": len(eligible), "items": eligible,
+           "total_chars": sum(i["chars"] for i in eligible), "path": f"desk/稿件/{stamp}/目录.json"}
+    out["quality"] = quality
     folder.mkdir(parents=True, exist_ok=True)
     _atomic_text(folder / "目录.json", json.dumps(out, ensure_ascii=False, indent=2))
     return out
@@ -984,6 +1057,11 @@ def _editorial_checks(meta: dict, body: str) -> dict:
     paragraphs = len([p for p in re.split(r"\n\s*\n", body) if p.strip()])
     public = " ".join([body, *(meta.get(key, "") for key in ("kicker", "hed", "deck", "by"))])
     issues = []
+    artifacts = catalog.reader_copy_artifacts(body)
+    for key in ("kicker", "hed", "deck", "by"):
+        artifacts.extend({**item, "field": key} for item in catalog.reader_copy_artifacts(catalog.edit_reader_text(str(meta.get(key) or ""))[0]))
+    if artifacts:
+        issues.append("含正文标签或未渲染标记")
     if not meta.get("hed") or not body:
         issues.append("缺少标题或正文")
     if edition.INTERNAL.search(public) or COT_RE.search(public):
@@ -1011,6 +1089,11 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
                 item = None
         if item:
             row = {"id": sid, **_body_quality(story, body), "editorial_checks": _editorial_checks(meta, body)}
+            for key in ("kicker", "hed", "deck", "by"):
+                for item in catalog.reader_copy_artifacts(catalog.edit_reader_text(str(meta.get(key) or ""))[0]):
+                    row["reader_artifacts"].append({**item, "field": key})
+                    row["errors"].append(f"{key} 含未渲染标记：{item['text']}")
+            row["ok"] = not row["errors"]
         else:
             row = {"id": sid, "ok": False, "body_chars": 0, "han": 0,
                    "target": _target(story), "errors": ["缺少有效成稿"]}
@@ -1197,13 +1280,17 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                 attempts = 1
             if force or not row["ok"]:
                 assigned = assignment(sid)
+                newly_detected = bool(row.get("reader_artifacts") and not assigned.get("revision_failed")
+                                      and not (failure_dir / f"{sid}.return.json").exists())
+                if newly_detected:
+                    assigned = {}
                 if assigned.get("status") == "in_flight" and (failure_dir / f"{sid}.return.json").is_file():
                     assigned = {}
                 rounds = assigned.get("attempts", 0)
                 if not isinstance(rounds, int) or rounds < 0:
                     rounds = 0
-                legacy = read_record(failure_dir / f"{sid}.json") if not assigned else {}
-                if not assigned and not legacy.get("error"):
+                legacy = read_record(failure_dir / f"{sid}.json") if not assigned and not newly_detected else {}
+                if not assigned and not legacy.get("error") and not newly_detected:
                     prior_volume = read_record(failure_dir / f"{sid}.volume.json")
                     if prior_volume.get("result") == "needs_evidence":
                         legacy = {**prior_volume, "error": "先前扩稿未达到约稿"}
@@ -1390,8 +1477,9 @@ def copy_lineup(root: Path, stamp: str, ids: str = "", force: bool = False) -> d
     return copy_materials(root, stamp, ids=ids, force=force)
 
 
-def _paras(body: str) -> str:
-    chunks = [html.escape(p.strip()) for p in re.split(r"\n\s*\n", body) if p.strip()]
+def _paras(body: str | list[str]) -> str:
+    paragraphs = body if isinstance(body, list) else re.split(r"\n\s*\n", body)
+    chunks = [html.escape(p.strip()) for p in paragraphs if p.strip()]
     if not chunks:
         return ""
     first, rest = chunks[0], chunks[1:]
@@ -1413,7 +1501,7 @@ def render_table(table: dict) -> str:
             f'<tbody>{"".join(rows)}</tbody></table></div>')
 
 
-def render_article(meta: dict, body: str, story: dict, lead: bool = False, figures: list | None = None) -> str:
+def render_article(meta: dict, body: str | list[str], story: dict, lead: bool = False, figures: list | None = None) -> str:
     kind = meta.get("kind") or "普通"
     sid = html.escape(meta.get("id") or "", quote=True)
     hed_class = "xxl" if lead else KIND_HED.get(kind, "l")
@@ -1440,7 +1528,7 @@ def render_article(meta: dict, body: str, story: dict, lead: bool = False, figur
         links.append(f'<a href="{html.escape(url, quote=True)}" rel="noopener noreferrer">{name}</a>')
     citation = '<p class="article-sources">来源：' + ' · '.join(links) + '</p>' if links else ''
     figs = "\n".join(render_figure(fig) for fig in (figures or []))
-    table = render_table(story["table"]) if "table" in story else ""
+    table = render_table(story["table"]) if story.get("table") else ""
     cls = ' class="ni"' if kind == "快讯" else ''
     return f'<article{cls} data-story-id="{sid}">\n{head}{figs}{_paras(body)}\n{table}{citation}\n</article>'
 
@@ -1512,12 +1600,18 @@ def render_figure(fig: dict) -> str:
 
 
 def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
+    import print_copy
     try:
         stories = edition.load_evidence(root, stamp)
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
     packed = pack(root, stamp)
     by_id = {it["id"]: it for it in packed["items"]}
+    blocked = [row for row in packed.get("quality", {}).get("items", []) if row.get("reader_artifacts")]
+    if blocked:
+        return {"ok": False, "error": "稿件含内部标签或未渲染标记，先退修再排版",
+                "errors": [f"{row['id']}：" + "；".join(row["errors"]) for row in blocked],
+                "ids": [row["id"] for row in blocked]}
     if not by_id:
         return {"ok": False, "error": "没有稿件，先 desk.py copy"}
     plan_path = root / "desk" / "版式" / f"{stamp}.json"
@@ -1540,29 +1634,25 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         used = [aid for page in pages for aid in [page.get("lead"), *(page.get("articles") or []), *(page.get("shorts") or [])] if aid]
         if len(used) != len(set(used)):
             return {"ok": False, "error": "同一稿件不能重复上版"}
+        records = {}
+        placements = {aid: page["id"] for page in pages
+                      for aid in (page.get("lead"), *page.get("articles", []), *page.get("shorts", [])) if aid}
+        images = {aid: [] for aid in used}
+        for fig in lineup.get("figures") or []:
+            aid = fig.get("article") or fig.get("article_id")
+            if aid not in images or (fig.get("page") and fig["page"] != placements[aid]):
+                return {"ok": False, "error": "图位与当前排版稿归属不符", "figure_id": fig.get("id")}
+            images[aid].append(fig)
         for aid in used:
             if aid not in stories or aid not in by_id:
                 return {"ok": False, "error": f"稿件未选或不存在: {aid}"}
-            meta, body = parse_front((root / by_id[aid]["path"]).read_text(encoding="utf-8"))
-            if meta.get("evidence_digest") != edition.story_digest(stories[aid]) or meta.get("kind") != stories[aid]["kind"] or not body.strip():
-                return {"ok": False, "error": f"稿件证据已变更或正文为空: {aid}"}
+            records[aid] = print_copy.read(root, stamp, aid, stories[aid], figures=images[aid])
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
     folder = root / "desk" / "稿件" / stamp
-    bodies = {}
-    metas = {}
-    ok_figs: list[str] = []
-    skip_figs: list[str] = []
-    for it in packed["items"]:
-        meta, body = parse_front((root / it["path"]).read_text(encoding="utf-8"))
-        bodies[it["id"]] = body
-        metas[it["id"]] = meta
     dt = date.fromisoformat(stamp)
-    week = "日一二三四五六"[dt.weekday() + 1 if dt.weekday() < 6 else 0]
-    # Monday Times: Monday is 一 in Chinese weekday with Monday=0 → 一
-    week_map = "一二三四五六日"
-    week = week_map[dt.weekday()]
-    suffix = (lineup or {}).get("title_suffix") or (metas.get(pages[0].get("lead") or "", {}).get("hed") or "")
+    week = "一二三四五六日"[dt.weekday()]
+    suffix = lineup.get("title_suffix") or records[lead_id]["meta"]["hed"]
     issue_stylesheet = Path("desk", "版式", f"{stamp}.css")
     stylesheet = issue_stylesheet.as_posix() if (root / issue_stylesheet).is_file() else "css/site.css"
     nav = "".join(f'<a href="#{p["id"]}">{html.escape(_page_label(p))}</a>' for p in pages)
@@ -1576,8 +1666,10 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         '<link rel="preconnect" href="https://fonts.googleapis.com" />',
         '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />',
         f'<link rel="stylesheet" href="{stylesheet}" />',
+        '<link rel="stylesheet" href="css/front-page.css" />',
         *(['<link rel="stylesheet" href="css/page-spacing.css" />']
           if any(p.get("spacing") == "compact" for p in pages) else []),
+        '<link rel="stylesheet" href="css/paper-frame.css" />',
         "</head>",
         "<body>",
         f'<nav class="nav">\n{nav}\n</nav>',
@@ -1593,39 +1685,22 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         lead_id = page.get("lead") or ""
         arts = list(page.get("articles") or [])
         shorts = list(page.get("shorts") or [])
-        def figures_for(aid: str) -> list:
-            attached = []
-            for fig in lineup.get("figures") or []:
-                target = fig.get("article") or fig.get("article_id")
-                if target != aid or (fig.get("page") and fig.get("page") != page["id"]):
-                    continue
-                src = _figure_src(fig)
-                # Images must be local project assets and have meaningful descriptions.
-                candidate = (root / src).resolve()
-                try:
-                    candidate.relative_to((root / "img").resolve())
-                except ValueError:
-                    skip_figs.append(fig.get("id") or src)
-                    continue
-                if not src or not candidate.is_file() or not candidate.stat().st_size or not (fig.get("alt") or fig.get("cap")):
-                    skip_figs.append(fig.get("id") or src or page["id"])
-                    continue
-                attached.append(fig)
-                ok_figs.append(fig.get("id") or src)
-            return attached
-        html_arts = [render_article(metas[aid], bodies[aid], stories[aid], lead=(aid == lead_id),
-                                    figures=figures_for(aid))
+        def render_record(aid):
+            record = records[aid]
+            return render_article(record["meta"], record["paragraphs"], record,
+                                  lead=aid == lead_id, figures=record["figures"])
+        html_arts = [render_record(aid)
                      for aid in [lead_id, *arts] if aid]
         inner.append(f"<div{flow_cls}>\n" + "\n\n".join(html_arts) + "\n</div>")
         if shorts:
-            html_short = [render_article(metas[aid], bodies[aid], stories[aid],
-                                         figures=figures_for(aid)) for aid in shorts]
+            html_short = [render_record(aid) for aid in shorts]
             if html_short:
                 band_n = min(3, len(html_short))
                 inner.append(f'<div class="flow band n{band_n}">\n' + "\n\n".join(html_short) + "\n</div>")
         inner.append(render_foot(page, dt))
         spacing = ' data-spacing="compact"' if page.get("spacing") == "compact" else ""
-        chunks.append(f'<section class="page" id="{page["id"]}"{spacing}>\n' + "\n".join(inner) + "\n</section>")
+        chunks.append('<div class="paper-frame">' + f'<section class="page" id="{page["id"]}"{spacing}>\n'
+                      + "\n".join(inner) + "\n</section></div>")
     chunks.append("</body></html>")
     out_html = root / f"{stamp}.html"
     out_html.write_text("\n".join(chunks) + "\n", encoding="utf-8")
@@ -1643,7 +1718,7 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         ],
         "n_copy": packed["n"],
         "total_chars": packed["total_chars"],
-        "figures": ok_figs,
-        "figures_skip": skip_figs,
+        "figures": [fig["id"] for record in records.values() for fig in record["figures"]],
+        "figures_skip": [],
         "catalog": str((folder / "目录.json").relative_to(root)).replace("\\", "/"),
     }

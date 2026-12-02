@@ -24,6 +24,218 @@ def _inner_page(stories: list[dict]) -> tuple[str, ...]:
     return totals[min(fitting, key=lambda n: (abs(n - 2500), -n))] if fitting else ()
 
 
+def _line_partitionable(items: list[dict]) -> bool | None:
+    """Exact line-only check; return unknown before an exponential search grows."""
+    n = len(items)
+    if not n:
+        return False
+    if n > 12:
+        return None
+    totals = [0] * (1 << n)
+    briefs = sum(1 << i for i, item in enumerate(items) if item["kind"] == "快讯")
+    groups = [[] for _ in items]
+    for mask in range(1, 1 << n):
+        bit = mask & -mask
+        i = bit.bit_length() - 1
+        totals[mask] = totals[mask ^ bit] + items[i]["body_chars"]
+        if 2200 <= totals[mask] <= 2800 and (not mask & briefs or mask & briefs == briefs):
+            groups[i].append(mask)
+    @lru_cache(None)
+    def visit(mask):
+        if not mask:
+            return True
+        first = (mask & -mask).bit_length() - 1
+        return any(group & mask == group and visit(mask ^ group) for group in groups[first])
+    return visit((1 << n) - 1)
+
+
+def _budget_advice(root: Path, stamp: str, packed: dict, slots: list[dict], desks: dict, recovery: dict) -> dict:
+    """Bounded arithmetic on actual copy; suggestions are not a layout approval."""
+    rows = packed["quality"]["items"]
+    pending = [row["id"] for row in rows if not row.get("ok")]
+    try:
+        evidence = edition.load_evidence(root, stamp)
+    except (ValueError, OSError):
+        evidence = {}
+    leads = []
+    for line_stories in desks.values():
+        for item in line_stories:
+            if item["kind"] not in {"普通", "深挖"} or not 800 <= item["body_chars"] <= 1200:
+                continue
+            try:
+                edition.check_headline(evidence[item["id"]])
+            except (ValueError, KeyError, TypeError):
+                continue
+            leads.append(item["id"])
+    heavy = set(packed["quality"].get("heavy_ids") or [])
+    usable_heavy = [item["id"] for items in desks.values() for item in items
+                    if item["id"] in heavy and item["body_chars"] <= 2800]
+    line_info = {}
+    for line in PAGE_LINES.values():
+        items = desks.get(line, [])
+        total = sum(item["body_chars"] for item in items)
+        remaining = list(items)
+        while group := _inner_page(remaining):
+            remaining = [item for item in remaining if item["id"] not in group]
+        remainder = sum(item["body_chars"] for item in remaining)
+        line_info[line] = {"actual_chars": total, "unallocated_ids": [item["id"] for item in remaining],
+                           "unallocated_chars": remainder,
+                           "page_gap": max(0, 2200 - remainder) if remainder < 2200 else 0}
+    assigned = []
+    simulated = {line: dict(info) for line, info in line_info.items()}
+    remaining_issue = max(0, 18000 - packed["quality"]["body_chars"])
+    need_heavy = not usable_heavy
+    need_headline = not leads
+    explicit_heavy = any(slot.get("requires_heavy") for slot in slots)
+    explicit_headline = any(slot.get("headline") for slot in slots)
+    headline_candidate = next((slot["withdrawn_id"] for slot in slots
+                               if slot.get("kind") in {"普通", "深挖"} and not slot.get("requires_heavy")), None)
+    heavy_candidate = next((slot["withdrawn_id"] for slot in slots
+                            if slot.get("kind") == "分析" and not slot.get("headline")), None)
+    if heavy_candidate is None:
+        heavy_candidate = next((slot["withdrawn_id"] for slot in slots
+                                if slot.get("kind") in {"普通", "深挖"} and not slot.get("headline")), None)
+    # Reserve records are already registered evidence; withdrawn and declined
+    # records must never become candidate recommendations.
+    from lineup_recovery import _eligible
+    reserves = recovery.get("reserves") or {}
+    if not isinstance(reserves, dict):
+        reserves = {}
+    for index, slot in enumerate(slots):
+        if ((slot.get("headline") and (slot.get("kind") not in {"普通", "深挖"} or slot.get("requires_heavy")))
+                or (slot.get("requires_heavy") and slot.get("kind") not in {"分析", "普通", "深挖"})):
+            assigned.append({"slot": slot["withdrawn_id"], "original_line": slot.get("line"),
+                             "priority_line": None, "role": "槽位条件冲突", "minimum": 0, "maximum": 0,
+                             "suggested_chars": 0, "eligible_reserves": [],
+                             "reason": "槽位体裁与头版或独版要求不兼容，须先调整空槽条件。"})
+            continue
+        # A required headline and a required independent heavy page need two
+        # different stories. Explicit slot requirements take precedence.
+        compatible_headline = slot.get("kind") in {"普通", "深挖"} and not slot.get("requires_heavy")
+        headline = bool(slot.get("headline")) or (need_headline and not explicit_headline and compatible_headline
+                   and slot["withdrawn_id"] == headline_candidate)
+        heavy_slot = bool(slot.get("requires_heavy")) or (need_heavy and not explicit_heavy
+                     and slot["withdrawn_id"] == heavy_candidate and not headline)
+        effective_slot = {**slot, "headline": headline, "requires_heavy": heavy_slot}
+        candidates = []
+        for sid, record in reserves.items():
+            try:
+                story = record["story"]
+                source_ids = {source.get("id") for source in story.get("sources") or []}
+                has_evidence = any(ref.get("source") in source_ids and ref.get("locator") and ref.get("excerpt")
+                                   for fact in story.get("facts") or [] for ref in fact.get("refs") or [])
+                if story.get("line") in PAGE_LINES.values() and has_evidence and _eligible(effective_slot, record):
+                    candidates.append({"id": sid, "line": story["line"], "kind": story["kind"]})
+            except (KeyError, TypeError, ValueError):
+                continue
+        candidate_lines = {item["line"] for item in candidates}
+        if heavy_slot and not pending:
+            for candidate_line in tuple(candidate_lines):
+                existing = desks.get(candidate_line, [])
+                if not existing:
+                    continue
+                possible_front = [item["id"] for item in existing if item["id"] in leads or
+                                  (item["kind"] == "普通" and item["body_chars"] <= 500)]
+                checks = [_line_partitionable(existing)] + [
+                    _line_partitionable([item for item in existing if item["id"] != sid]) for sid in possible_front]
+                if all(check is False for check in checks):
+                    candidate_lines.remove(candidate_line)
+        ranked = sorted(candidate_lines, key=lambda line: (
+            line == "评论" and not simulated[line]["actual_chars"],
+            0 if not simulated[line]["actual_chars"] else 1,
+            simulated[line]["page_gap"] or 2801,
+            line != slot.get("line")))
+        line = ranked[0] if ranked else None
+        gap = simulated[line]["page_gap"] if line else 0
+        if headline:
+            kind, low, high, target = "普通或短深挖头版主稿", 800, 1200, 1000
+            if line:
+                need_headline = False
+        elif heavy_slot:
+            kind = "分析独版重稿" if slot.get("kind") == "分析" else "深挖独版重稿"
+            low, high, target = 2500, 2800, 2600
+            if line:
+                need_heavy = False
+        elif slot.get("kind") == "快讯":
+            kind, low, high, target = "快讯", 100, 300, 140
+        elif slot.get("kind") == "评论":
+            kind, low, high, target = "评论", 350, 2800, 900
+        elif slot.get("kind") == "分析":
+            kind, low, high, target = "分析", 350, 2800, 900
+        else:
+            kind, low, high = "普通陪稿", 350, 2800
+            target = max(low, min(high, max(gap, (remaining_issue + len(slots) - index - 1) // (len(slots) - index))))
+        assigned.append({"slot": slot["withdrawn_id"], "original_line": slot.get("line"),
+                         "priority_line": line, "role": kind, "minimum": low, "maximum": high,
+                         "suggested_chars": target, "eligible_reserves": candidates,
+                         "reason": ("头版主稿须经一手或两条独立来源核验；出头版后该线正文减少。" if headline else
+                                    "重稿须至少 2500 汉字、独占内版；不得用不足的事实凑字。" if heavy_slot else
+                                    f"该线当前未组合正文约 {simulated[line]['unallocated_chars']} 字，距 2200 字约 {gap} 字。" if line else
+                                    "尚无符合该槽条件的已登记备选；先核实原件并登记，不能假定某条线已有材料。")})
+        if not candidates:
+            assigned[-1]["reason"] += " 尚无符合该槽条件的已登记备选，须先核实材料。"
+        remaining_issue = max(0, remaining_issue - target)
+        # A headline may leave this line entirely, and a heavy story is its own
+        # page, so neither can safely fill the line's remaining gap.
+        if line and not headline and not heavy_slot:
+            simulated[line]["actual_chars"] += target
+            simulated[line]["unallocated_chars"] += target
+            simulated[line]["page_gap"] = max(0, 2200 - simulated[line]["unallocated_chars"])
+    original_lines = {slot.get("line") for slot in slots}
+    blockers = []
+    if not pending:
+        for line, info in line_info.items():
+            if line == "评论" or line in original_lines:
+                continue
+            items = desks.get(line, [])
+            # Consider all possible removals to the front, including a future
+            # headline on another line. This is deliberately permissive: only
+            # report impossibility if every such case fails.
+            line_leads = [item["id"] for item in items if item["id"] in leads]
+            companions = [item["id"] for item in items if item["kind"] == "普通" and item["body_chars"] <= 500]
+            removals = [set()] + [{sid} for sid in line_leads + companions]
+            removals += [{lead, companion} for lead in line_leads for companion in companions if lead != companion]
+            results = [_line_partitionable([item for item in items if item["id"] not in removed]) for removed in removals]
+            if results and all(result is False for result in results):
+                detail = "、".join(f"{item['id']}（{item['body_chars']}字）" for item in items) or "无成稿"
+                gap = max(0, 2200 - info["actual_chars"])
+                adjustment = (f"至少补 {gap} 字" if gap else "调整这些稿件篇幅，使每组为 2200–2800 字")
+                blockers.append({"line": line, "actual_chars": info["actual_chars"],
+                                 "shortfall": gap, "ids": [item["id"] for item in items],
+                                 "action": f"仅补原线无法形成{line}版（{detail}）；将一个空槽改约{line}线，或在证据充足时{adjustment}后重算。"})
+    # Give the hard blocker priority over a merely greedy residual estimate.
+    # An estimated companion is a candidate, not proof of a full partition.
+    available = [item for item in assigned if item["role"] == "普通陪稿"]
+    for blocker in blockers:
+        proposal = next((item for item in available if any(candidate["line"] == blocker["line"]
+                        for candidate in item["eligible_reserves"])), None)
+        if not proposal:
+            continue
+        available.remove(proposal)
+        info = line_info[blocker["line"]]
+        proposal.update(priority_line=blocker["line"],
+                        suggested_chars=max(350, min(2800, info["page_gap"] or 2200)),
+                        reason=(f"该线现有稿件无法按版面门槛分组；先考虑约陪稿补足"
+                                f"{ '、'.join(info['unallocated_ids']) or '该线' }的候选组合，"
+                                "须按补稿后的实际正文重新全刊分版。"))
+    remaining_issue = max(0, 18000 - packed["quality"]["body_chars"] -
+                          sum(item["suggested_chars"] for item in assigned))
+    actions = [blocker["action"] for blocker in blockers]
+    actions.extend(f"{item['slot']}：{item['reason']}" for item in assigned if item["role"] == "槽位条件冲突")
+    if need_headline:
+        actions.append("仍缺符合证据条件的 800–1200 字头版主稿；核查现有稿或另留一个普通稿空槽。")
+    if need_heavy:
+        actions.append("仍缺独版重稿；另留一个空槽约 2500–2800 字分析或深挖，须有足量已核材料。")
+    if remaining_issue:
+        actions.append(f"按建议约稿后全刊仍约缺 {remaining_issue} 字；核查可扩写稿件或调整约稿。")
+    if pending:
+        actions.append("仍有未通过预审的选稿，其最终字数未知；原线可行性暂不能确定。")
+    return {"status": "预算推算，非签样", "lines": line_info, "ready_headline_ids": leads,
+            "ready_heavy_ids": usable_heavy, "pending_ids": pending, "slots": assigned,
+            "original_line_blockers": blockers, "actions": actions,
+            "note": "按现有通过预审的正文估算；须在补稿后重新运行完整分版、核图及终审。"}
+
+
 def save(root: Path, stamp: str, packed: dict, recovery: dict) -> dict:
     rows = {row["id"]: row for row in packed["quality"]["items"] if row["ok"]}
     desks = defaultdict(list)
@@ -45,21 +257,11 @@ def save(root: Path, stamp: str, packed: dict, recovery: dict) -> dict:
     path = root / "desk" / "版式" / f"{stamp}.预排.json"
     missing = max(0, 18000 - packed["quality"]["body_chars"])
     slots = recovery["open_slots"]
-    budgets = {}
-    flexible = []
-    for slot in slots:
-        if slot["requires_heavy"] or slot.get("headline"):
-            budgets[slot["withdrawn_id"]] = 2600 if slot["requires_heavy"] else 1000
-        else:
-            flexible.append(slot)
-    remaining = max(0, missing - sum(budgets.values()))
-    for index, slot in enumerate(flexible):
-        share = (remaining + len(flexible) - index - 1) // (len(flexible) - index)
-        low, high = (100, 300) if slot["kind"] == "快讯" else (350, 2800)
-        budgets[slot["withdrawn_id"]] = min(high, max(low, share))
-        remaining = max(0, remaining - budgets[slot["withdrawn_id"]])
+    advice = _budget_advice(root, stamp, packed, slots, desks, recovery)
+    budgets = {item["slot"]: item["suggested_chars"] for item in advice["slots"]}
     result = {"date": stamp, "sections": sections, "open_slots": slots,
               "issue_shortfall": missing, "suggested_target_chars": budgets,
+              "budget_advice": advice,
               "path": path.relative_to(root).as_posix()}
     data = json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
     if not path.is_file() or path.read_bytes() != data:

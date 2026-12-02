@@ -461,9 +461,14 @@ def record_desk_progress(journal: Journal, stamp: str) -> None:
         "receipts": [name for name in ("核稿", "核图", "终审") if (proof / (name + ".json")).is_file()],
     }
     try:
-        catalog = json.loads((desk / "稿件" / stamp / "目录.json").read_text(encoding="utf-8"))
-        saved["evidence_matched_drafts"] = catalog["n"]
-        saved["body_chars"] = catalog["quality"]["body_chars"]
+        import copywrite
+        document = edition._read_evidence_document(ROOT, stamp)
+        stories = edition._validate_evidence(stamp, document, allow_open=True)
+        drafts = copywrite._packed_items(ROOT, stamp, stories)
+        quality = copywrite._edition_quality(ROOT, stories, drafts)
+        saved["evidence_matched_drafts"] = len(drafts)
+        saved["body_chars"] = quality["body_chars"]
+        saved["open_slots"] = [slot["withdrawn_id"] for slot in edition._recovery_state(document)["open_slots"]]
     except (OSError, ValueError, KeyError, TypeError):
         pass
     if saved != journal.data.get("saved"):
@@ -503,6 +508,8 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
             plan = page_work.save(ROOT, stamp, packed, recovery)
             return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "全刊现缺字数": plan["issue_shortfall"],
                                              "各空位建议约稿字数": plan["suggested_target_chars"],
+                                             "约稿角色与采访线": plan["budget_advice"]["slots"],
+                                             "逐版待办": plan["budget_advice"]["actions"],
                                              "可预排稿": plan["path"]}, ensure_ascii=False)
         packed = copywrite.pack(ROOT, stamp)
     quality = packed.get("quality", {})
@@ -718,7 +725,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                   f"接续当前刊期已落盘成果。{brief}")
         if stage == "reserve":
             prompt = (f"你是《星期时报》{stamp} 的备稿编辑。正式撤稿已经生效，当前待补版位：{reason}。"
-                      "其他稿件正在独立处理。先看 pack 的备稿池、预排和本期各线 feed。"
+                      "先看 pack.page_work.budget_advice 的当前版位、采访线与缺口，再查本期各线 feed。"
                       "从 feed 返回的备选线索和已存原件起步；待归线或缺日期的材料先查原件。"
                       "有多个独立空位时可把不同线的材料并行交取材工位。每核实一个选题就提交，随后再接下一项。"
                       "优先用已核且成稿的同刊备选；同线缺稿时从其他适合的采访线查可承担该职能的题。"
@@ -726,7 +733,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                       "调用 mcp__desk__select(date,evidence)，evidence 是 {operation:'reserve',story:完整单篇证据} 的 JSON；"
                       "重稿证据充足时规划 target_chars 为 2500–2800；如需成稿，正式写稿服务接手，可用 "
                       "{operation:'write_reserve',id:已登记编号} 接续。有既存合格成稿时可附 draft。"
-                      "看到 replacement_id 后移交排版；还有开放版位就继续。不要将旧稿改 ID 送回，不要手改证据文件。"
+                      "接替一席就重新查询空位；所有空位关闭后移交排版。已退选题不得换标题或日期再投。重复选题立即换一条有独立原件的新闻。"
                       f"{action}")
         if turn == 1 and previous_action:
             prompt += f"\n上次未完成的原因：{previous_action}"

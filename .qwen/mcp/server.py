@@ -120,12 +120,12 @@ def feed(line: str = "", date: str = "", url: str = "") -> str:
 
 
 @mcp.tool(
-    description="Read-only source coverage for each fact of currently selected stories, based on verified cached originals and the latest completed source check. Does not perform network access or approve copy.",
+    description="List source coverage by selected ID; pass id for individual fact locators and original hashes, based on verified cached originals and the latest completed source check. Does not perform network access or approve copy.",
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
-def source_status(date: str) -> str:
-    return _json(_run(["source-status", "--date", date.strip()], timeout=60))
+def source_status(date: str, id: str = "") -> str:
+    return _json(_run(["source-status", "--date", date.strip(), "--id", id.strip()], timeout=60))
 
 
 @mcp.tool(
@@ -363,7 +363,7 @@ def review_inputs(date: str, group: str, id: str = "") -> str:
 
 
 @mcp.tool(
-    description="Select verified stories or reserve a replacement. Inspect vacancies with {operation:'status'}. After checking originals and alternatives, withdraw a current story with {operation:'withdraw',id,evidence_digest,cause:'missing_source'|'copy_review',reason,alternatives_checked}; copy_review additionally requires current fingerprint and receipt_sha256. Missing-source withdrawals require a completed source-status check with an unverified fact. Resume a registered reserve with {operation:'write_reserve',id}.",
+    description="Select verified stories. Submit {operation:'reserve',story,draft?} for a replacement, or {operation:'revise_story',id,evidence_digest,story,min_chars?,max_chars?} to have the writer revise one existing assignment before replacing its copy. Inspect vacancies with {operation:'status'}. After checking originals and alternatives, withdraw a current story with {operation:'withdraw',id,evidence_digest,cause:'missing_source'|'copy_review',reason,alternatives_checked}; copy_review additionally requires current fingerprint and receipt_sha256. Missing-source withdrawals require a completed source-status check with an unverified fact. Resume a registered reserve with {operation:'write_reserve',id}.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -372,7 +372,7 @@ def select(date: str, evidence: str) -> str:
         request = json.loads(evidence)
     except ValueError:
         return _json({"ok": False, "error": "evidence 须为 JSON 对象"})
-    writing = isinstance(request, dict) and request.get("operation") in ("reserve", "write_reserve")
+    writing = isinstance(request, dict) and request.get("operation") in ("reserve", "write_reserve", "revise_story")
     with _body_tmp(evidence, prefix="desk-evidence-") as body_file:
         return _json(_run(["select", "--date", date, "--body-file", body_file], timeout=3600 if writing else 20))
 

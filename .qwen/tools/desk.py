@@ -536,7 +536,21 @@ def cmd_source(args) -> dict:
 
 def cmd_source_status(args) -> dict:
     import source_archive
-    return source_archive.evidence_report(Path(args.root), _stamp(args.date))
+    report = source_archive.evidence_report(Path(args.root), _stamp(args.date))
+    sid = getattr(args, "id", "")
+    if sid:
+        row = next((row for row in report["stories"] if row["id"] == sid), None)
+        if row is None:
+            raise ValueError("该 ID 不在本期选稿中")
+        return {"ok": True, "date": report["date"], "complete": report["complete"], "story": row}
+    brief = []
+    for row in report["stories"]:
+        by_status = {}
+        for fact in row["facts"]:
+            by_status.setdefault(fact["status"], []).append(fact["number"])
+        brief.append({"id": row["id"], "evidence_digest": row["evidence_digest"], "status": row["status"],
+                      "fact_numbers": by_status})
+    return {**report, "stories": brief, "next": "按 ID 查询原件链接、哈希和对应事实，再处理该稿。"}
 
 
 def cmd_check(args) -> dict:
@@ -884,6 +898,10 @@ def cmd_select(args) -> dict:
     root, stamp = Path(args.root), _stamp(args.date)
     raw = _load_body(args)
     request = json.loads(raw)
+    if isinstance(request, dict) and request.get("operation") == "revise_story":
+        import revision
+        return revision.revise(root, stamp, request.get("id"), request.get("evidence_digest"), request.get("story"),
+                               min_chars=request.get("min_chars", 0), max_chars=request.get("max_chars", 2800))
     if isinstance(request, dict) and request.get("operation") == "withdraw":
         import hashlib
         sid, digest = request.get("id"), request.get("evidence_digest")
@@ -1633,6 +1651,7 @@ def main() -> None:
 
     source_status = sub.add_parser("source-status", help="只读核对当前入选事实的原件覆盖及来源检查状态")
     source_status.add_argument("--date", required=True)
+    source_status.add_argument("--id", default="", help="读取一篇选稿的逐事实来源与核实状态")
     source_status.set_defaults(func=cmd_source_status)
 
     mats = sub.add_parser("materials", help="列出素材路径，不含正文")
@@ -1670,7 +1689,14 @@ def main() -> None:
 
     args = p.parse_args()
     try:
-        out = args.func(args)
+        recovered = None
+        if args.cmd in {"copy", "select", "pack", "put", "compose", "prepare", "review", "review-inputs",
+                        "publish", "source", "source-status", "feed"}:
+            root, stamp = Path(args.root), _stamp(args.date)
+            if (root / "schedule" / stamp / "revision" / "transaction.json").is_file():
+                import revision
+                recovered = revision.recover(root, stamp)
+        out = recovered if recovered and not recovered.get("ok") else args.func(args)
     except (OSError, ValueError) as exc:
         out = {"ok": False, "error": str(exc)}
     dump(out)

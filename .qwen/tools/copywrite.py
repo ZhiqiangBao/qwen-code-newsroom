@@ -120,7 +120,7 @@ def parse_front(text: str) -> tuple[dict, str]:
 
 
 STYLE_RE = re.compile(
-    r"(?:^|[。！？\n])\s*(值得注意的是|综上所述|不难看出|需要指出的是)[，,：:]"
+    r"(?:^|[。！？\n：:])\s*[“‘「『\"]?\s*(值得注意的是|综上所述|不难看出|需要指出的是)[，,：:]"
 )
 COT_RE = re.compile(
     r"(?i)\b(wait|source analysis|word count|constraint check|drafting|"
@@ -137,6 +137,35 @@ def _output_markers(text: str) -> list[dict]:
             if marker not in markers:
                 markers.append(marker)
     return markers
+
+
+def _edit_fact_transitions(body: str, story: dict) -> tuple[str, list[dict]]:
+    """Remove only an unquoted transition before an exact sourced fact sentence."""
+    edits = []
+    replacements = []
+    for match in STYLE_RE.finditer(body):
+        before = body[:match.start(1)]
+        if any(before.count(a) != before.count(b) for a, b in (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"))) or before.count('"') % 2:
+            continue
+        following = re.match(r"([^。！？\n]+)(?:[。！？]|$)", body[match.end():])
+        if not following:
+            continue
+        sentence = following.group(1).strip()
+        if re.search(r"[“”‘’「」『』\"']", sentence):
+            continue
+        compact = re.sub(r"\s+", "", sentence)
+        if len(re.findall(r"[\u4e00-\u9fff0-9]", compact)) < 16:
+            continue
+        anchor = next((fact for fact in story.get("facts") or []
+                       if fact.get("refs") and compact in re.sub(r"\s+", "", str(fact.get("text") or ""))), None)
+        if not anchor:
+            continue
+        replacements.append((match.start(1), match.end()))
+        edits.append({"marker": match.group(1), "fact": anchor.get("_original_index"),
+                      "reason": "引号外后续完整事实句与已核事实原文一致"})
+    for start, end in reversed(replacements):
+        body = body[:start] + body[end:]
+    return body, edits
 
 
 def _writer_brief(root: Path) -> str:
@@ -202,6 +231,7 @@ def _save_writer_receipt(root: Path, stamp: str, slug: str, result: dict) -> Non
                  "fallback_cause": receipt.get("fallback_cause"), "fact_groups": receipt.get("fact_groups"),
                  "excluded_evidence": receipt.get("excluded_evidence"),
                  "output_issues": receipt.get("output_issues"),
+                 "local_edits": receipt.get("local_edits"),
                  "segments": receipt.get("segments"), "failure": receipt.get("failure"),
                  "outcome": "success" if result.get("ok") else result.get("code") or "content_failed"})
     _atomic_text(path, json.dumps(rows, ensure_ascii=False, indent=2))
@@ -396,12 +426,14 @@ def _independent_fact_groups(story: dict) -> list[list[int]]:
     components = {}
     for index in unique:
         components.setdefault(find(index), []).append(index)
-    groups = [[], [], []]
-    for component in sorted(components.values(), key=len, reverse=True):
-        min(groups, key=len).extend(component)
-    if any(len(group) < 3 for group in groups):
-        return []
-    return [sorted(group) for group in groups]
+    choices = (4, 3) if len(unique) >= 24 and len(components) >= 4 else (3,)
+    for count in choices:
+        groups = [[] for _ in range(count)]
+        for component in sorted(components.values(), key=len, reverse=True):
+            min(groups, key=len).extend(component)
+        if all(len(group) >= 3 for group in groups):
+            return [sorted(group) for group in groups]
+    return []
 
 
 def _segmented_revision(story: dict, system: str, role: str, primary: str, routes: set[str], target: int,
@@ -419,6 +451,10 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
     receipt["segments"] = []
     weights = [sum(count_chars(story["facts"][i]["text"]) for i in group) for group in groups]
     for number, group in enumerate(groups, 1):
+        # The fourth group is reserved as a bounded continuation only when
+        # the first three do not yet meet the heavy-story Han requirement.
+        if number == 4 and sum(len(re.findall(r"[\u4e00-\u9fff]", section)) for section in sections) >= 2500:
+            break
         facts = []
         for index in group:
             fact = story["facts"][index]
@@ -464,6 +500,8 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
             raw = _normalize_model_text(response.get("text") or "")
             meta, body = parse_front(raw)
             body = clean_copy_body(body)
+            before_markers = _output_markers(body)
+            body, local_edits = _edit_fact_transitions(body, story)
             reasons = []
             if (raw.startswith("---") and not meta) or raw.startswith("```"):
                 reasons.append("格式不完整")
@@ -475,7 +513,8 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                 reasons.append("含套话")
             record["attempts"].append({"chars": count_chars(body),
                                        "han": len(re.findall(r"[\u4e00-\u9fff]", body)),
-                                       "reasons": reasons, "markers": _output_markers(body)})
+                                       "reasons": reasons, "markers": _output_markers(body),
+                                       "local_edits": {"before": before_markers, "after": _output_markers(body), "edits": local_edits}})
             if not reasons:
                 break
             if attempt:
@@ -610,6 +649,13 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             heading = re.match(r"^#{1,2}\s+([^\n]+)\n+", body)
             if heading and heading.group(1).strip() == title.strip():
                 body = body[heading.end():].strip()
+        before_markers = _output_markers(body)
+        body, local_edits = _edit_fact_transitions(body, story)
+        if local_edits:
+            if receipt is None:
+                receipt = {"method": "evidence_view", "excluded_evidence": excluded}
+            receipt.setdefault("local_edits", []).append({"attempt": attempt + 1, "before": before_markers,
+                                                        "after": _output_markers(body), "edits": local_edits})
         issues = []
         malformed = (text.startswith("---") and not meta) or text.startswith("```")
         if not body or malformed:

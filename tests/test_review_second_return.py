@@ -70,8 +70,12 @@ class SecondReturn(unittest.TestCase):
         saved = copy_review.save(self.root, STAMP, record)
         return json.loads((self.root / saved['path']).read_text(encoding='utf-8'))
 
-    def perform_return(self, *, service_failure=False):
+    def perform_return(self, *, service_failure=False, legacy_first=False):
         first = self.save_review('target', '硬伤')
+        if legacy_first:
+            first.pop('reader_sha256')
+            path = self.root / 'desk' / '校对' / STAMP / '稿件预审' / 'target.json'
+            path.write_text(json.dumps(first, ensure_ascii=False), encoding='utf-8')
         report = {'stories': [{'id': sid, 'status': 'ready', 'facts': []} for sid in self.stories]}
         revised = {'ok': True, 'draft': self.draft('target', '修回稿')}
         if service_failure:
@@ -162,6 +166,15 @@ class SecondReturn(unittest.TestCase):
         for entry in data['requests'].values(): entry.pop('first_preflight', None)
         ledger.write_text(json.dumps(data), encoding='utf-8')
         self.assertIsNone(revision.preflight_return(self.root, STAMP, 'target', first['evidence_digest']))
+
+    def test_new_return_captures_valid_legacy_first_receipt_with_reader_hash(self):
+        first, result = self.perform_return(legacy_first=True)
+        self.assertTrue(result['ok'], result)
+        second = self.save_review('target', '硬伤', '事实硬伤')
+        proof = revision.preflight_return(self.root, STAMP, 'target', second['evidence_digest'])
+        self.assertTrue(proof and proof['replace'])
+        self.assertEqual(proof['first_preflight'], first)
+        self.assertNotIn('reader_sha256', proof['first_preflight'])
 
     def test_first_reader_hash_mismatch_cannot_be_used_as_return_proof(self):
         first, result = self.perform_return()

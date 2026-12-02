@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -190,8 +191,10 @@ def preflight_return(root: Path, stamp: str, sid: str, digest: str) -> dict | No
                 or not isinstance(first, dict) or entry.get('original_draft_sha256') == current['draft_sha256']
                 or first.get('status') not in {'待核', '硬伤'}):
             continue
+        reader_hash = entry.get('first_reader_sha256')
         if (entry.get('first_preflight_digest') != edition.story_digest(first)
-                or entry.get('first_reader_sha256') != first.get('reader_sha256')):
+                or not isinstance(reader_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', reader_hash)
+                or (first.get('reader_sha256') is not None and first.get('reader_sha256') != reader_hash)):
             continue
         original = {'id': sid, 'draft_sha256': entry.get('original_draft_sha256'),
                     'evidence_digest': entry.get('expected_digest'),

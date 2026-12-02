@@ -19,6 +19,33 @@ def _record_path(root: Path, stamp: str, sid: str) -> Path:
     return folder / (sid + '.json')
 
 
+def _resolved_production_only(record: dict, edits: list[dict]) -> bool:
+    """Recognize a narrowly described *remaining* production-only defect."""
+    if record.get('reader_sha256') or record.get('status') not in {'硬伤', '待核'}:
+        return False
+    basis = record.get('basis')
+    if not isinstance(basis, str):
+        return False
+    match = re.search(r'(?:剩余硬伤|剩余问题|剩余缺陷)\s*[:：](.*?)(?=下一步\s*[:：])', basis, re.S)
+    if not match:
+        return False
+    remaining = match.group(1)
+    plain = re.sub(r'『[^』]*』|《[^》]*》', '', remaining)
+    if re.search(r'事实|数字|数据|日期|时间|引语|人物|错|不符|不实|不准确|缺少|缺失|无依据|未经证实|捏造|矛盾|误导|侵权|出处不明|推断|失真|夸大|虚假|证据|争议|归因', plain):
+        return False
+    kinds = {edit.get('code') for edit in edits}
+    needs_label = '标签' in remaining
+    needs_attribution = '重复' in remaining
+    needs_markup = bool(re.search(r'(?i)markdown|粗体|反引号', remaining))
+    label = 'body_label' in kinds and '正文' in remaining and needs_label
+    attribution = ('repeated_attribution' in kinds and needs_attribution
+                   and any(word in remaining for word in ('署名', '归属', '来源', '（据')))
+    markup = 'raw_markdown' in kinds and needs_markup
+    if (needs_label and not label) or (needs_attribution and not attribution) or (needs_markup and not markup):
+        return False
+    return bool(label or attribution or markup) and all(code in {'body_label', 'raw_markdown', 'repeated_attribution'} for code in kinds)
+
+
 def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> dict:
     if sid not in stories:
         raise ValueError('该稿不在当前入选阵容')
@@ -37,7 +64,12 @@ def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> di
     sources = {source['id']: source for source in story['sources']}
     refs = [{'url': sources[ref['source']]['url'], 'locator': ref['locator']}
             for fact in story['facts'] for ref in fact['refs']]
+    reader_meta = {field: catalog.edit_reader_text(str(meta.get(field) or ''))[0]
+                   for field in ('kicker', 'hed', 'deck', 'by')}
+    reader_payload = json.dumps({'text': clean_body.strip(), 'meta': reader_meta}, ensure_ascii=False,
+                                sort_keys=True, separators=(',', ':')).encode('utf-8')
     current = {'id': sid, 'draft': entry['path'], 'draft_sha256': hashlib.sha256(data).hexdigest(),
+               'reader_sha256': hashlib.sha256(reader_payload).hexdigest(),
                'evidence_digest': edition.story_digest(story), 'anchor': anchor, 'sources': refs}
     if body_edits and legacy_anchor != anchor:
         # The old anchor is reusable only if it contains a meaningful part of
@@ -61,7 +93,11 @@ def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> di
         current['status'] = 'ready' if record['status'] == '通过' else 'pending'
         current['review_status'] = record['status']
         current['receipt'] = path.relative_to(root).as_posix()
-        if record['status'] != '通过':
+        if _resolved_production_only(record, body_edits):
+            current.update(status='pending', review_status='待复核', previous_review_status=record['status'],
+                           reader_recheck_required=True,
+                           reason='制作残留已作确定性编辑，须独立核稿工位复核净文；原硬伤记录保留')
+        elif record['status'] != '通过':
             current['reason'] = record['basis']
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         current.update(status='pending', reason='缺少当前稿件与证据版本的有效预审回执')
@@ -112,6 +148,9 @@ def validate(record: dict, stamp: str, current: dict, *, allow_legacy_anchor: bo
         raise ValueError('预审稿号或日期不符')
     if any(record.get(k) != current.get(k) for k in ('draft_sha256', 'evidence_digest')):
         raise ValueError('稿件或证据已变化，请重新核稿')
+    if ((record.get('reader_sha256') is not None or current.get('reader_recheck_required'))
+            and record.get('reader_sha256') != current.get('reader_sha256')):
+        raise ValueError('净文已变化或缺少净文哈希，请重新核稿')
     if not str(record.get('reviewer') or '').strip():
         raise ValueError('预审缺少实际核稿工位')
     if record.get('status') not in {'通过', '待核', '硬伤'}:
@@ -142,6 +181,9 @@ def save(root: Path, stamp: str, record: dict) -> dict:
         current = inputs(root, stamp, sid, include_originals=False)['drafts'][sid]
         if 'draft_sha256' not in current:
             raise ValueError(current.get('reason') or '稿件不可预审')
+        if record.get('reader_sha256') is not None and record.get('reader_sha256') != current.get('reader_sha256'):
+            raise ValueError('净文已变化，请重新核稿')
+        record = {**record, 'reader_sha256': current['reader_sha256']}
         validate(record, stamp, current)
         target = _record_path(root, stamp, sid)
         publish._atomic_write(target, (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))

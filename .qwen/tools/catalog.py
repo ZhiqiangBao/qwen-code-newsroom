@@ -128,7 +128,34 @@ def edit_reader_text(text: str) -> tuple[str, list[dict]]:
             edits.append({"line": number, "code": item['code'], "before": content, "after": edited})
         if edited:
             output.append(edited + ending)
-    return ''.join(output), edits
+    clean = ''.join(output)
+    # Preserve the first and last exact, single-source paragraph-end credits.
+    # Quoted passages and paragraphs with other attribution are never changed.
+    pattern = re.compile(r'（据(?P<source>[A-Za-z0-9\u4e00-\u9fff· .-]{2,32})(?:《[^《》\r\n]{1,160}》)?）(?=[。！？!?]?\s*$)')
+    parts = re.split(r'(\n[ \t]*\n)', clean)
+    matches = []
+    for index in range(0, len(parts), 2):
+        paragraph = parts[index]
+        match = pattern.search(paragraph)
+        if match and not re.search(r'[和与及]', match.group('source')):
+            matches.append((index, match.group(), match.start(), match.end()))
+    grouped = {}
+    for match in matches:
+        grouped.setdefault(match[1], []).append(match)
+    for credit, group in grouped.items():
+        if len(group) < 3:
+            continue
+        for index, _, start, end in group[1:-1]:
+            paragraph = parts[index]
+            prefix = paragraph[:start]
+            if (any(mark in prefix for mark in ('“', '”', '‘', '’', '「', '」', '『', '』', '"', "'"))
+                    or re.search(r'(?<!数)据', prefix)):
+                continue
+            before = paragraph
+            parts[index] = paragraph[:start] + paragraph[end:]
+            edits.append({"line": 1 + clean[:sum(len(piece) for piece in parts[:index])].count('\n'),
+                          "code": "repeated_attribution", "before": credit, "after": ""})
+    return ''.join(parts), edits
 
 
 def window(stamp: str) -> tuple[str, str]:

@@ -47,6 +47,75 @@ class CopyMarkup(unittest.TestCase):
                        '数据背后的变化', '正文中的三项指标均有改善。'):
             with self.subTest(sample=sample): self.assertEqual(catalog.edit_reader_text(sample), (sample, []))
 
+    def test_identical_attributions_are_bounded_and_preserve_quotes_and_sources(self):
+        credit = '（据IT之家《一则实际报道标题》）'
+        body = '\n\n'.join('段落内容' + str(i) + '。' + credit for i in range(5))
+        clean, edits = catalog.edit_reader_text(body)
+        self.assertEqual(clean.count(credit), 2)
+        data = '\n\n'.join('数据内容' + str(i) + '。' + credit for i in range(4))
+        self.assertEqual(catalog.edit_reader_text(data)[0].count(credit), 2)
+        self.assertEqual(sum(x['code'] == 'repeated_attribution' for x in edits), 3)
+        for i in range(5): self.assertIn('段落内容' + str(i), clean)
+        two = '第一段。' + credit + '\n\n第二段。' + credit
+        self.assertEqual(catalog.edit_reader_text(two), (two, []))
+        mixed = ('首段。' + credit + '\n\n据其他媒体称，第二段。' + credit +
+                 '\n\n他说“引语内容”。' + credit + '\n\n末段。' + credit)
+        self.assertEqual(catalog.edit_reader_text(mixed), (mixed, []))
+        multi = '（据新华社和路透社）'
+        text = '\n\n'.join('正文内容。' + multi for _ in range(4))
+        self.assertEqual(catalog.edit_reader_text(text), (text, []))
+        different = '第一段。' + credit + '\n\n第二段。（据新华社）\n\n第三段。' + credit
+        self.assertEqual(catalog.edit_reader_text(different), (different, []))
+
+    def test_old_production_only_hard_issue_requires_independent_clean_review(self):
+        credit = '（据IT之家《一则实际报道标题》）'
+        body = '正文\n\n' + '\n\n'.join('第' + str(i) + '段报道事实内容充足。' + credit for i in range(5))
+        self.draft.write_text(self.head + body, encoding='utf-8')
+        entry = {'story': {'path': self.draft.relative_to(self.root).as_posix()}}
+        target = copy_review._record_path(self.root, STAMP, 'story'); target.parent.mkdir(parents=True)
+        old = {'id': 'story', 'date': STAMP, 'status': '硬伤', 'reviewer': 'test',
+               'draft_sha256': hashlib.sha256(self.draft.read_bytes()).hexdigest(), 'evidence_digest': self.digest,
+               'basis': '原件逐项已核。剩余硬伤：独立正文标签不得见报；同一条（据IT之家）在五段末重复，应合并署名。下一步：重新核稿。',
+               'source_url': 'https://example.org/a', 'source_locator': '第一段'}
+        def store(record): target.write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+        store(old)
+        row = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        self.assertEqual(row['status'], 'pending')
+        self.assertEqual(row['review_status'], '待复核')
+        self.assertTrue(row['reader_recheck_required'])
+        self.assertEqual(json.loads(target.read_text(encoding='utf-8'))['status'], '硬伤')
+        mixed = {**old, 'basis': old['basis'].replace('同一条', '数字错误，且同一条')}
+        store(mixed)
+        row_mixed = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        self.assertEqual(row_mixed['review_status'], '硬伤')
+        two_body = '正文\n\n第一段事实内容充足。' + credit + '\n\n第二段事实内容充足。' + credit
+        self.draft.write_text(self.head + two_body, encoding='utf-8')
+        store({**old, 'draft_sha256': hashlib.sha256(self.draft.read_bytes()).hexdigest()})
+        unresolved = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        self.assertEqual(unresolved['review_status'], '硬伤')
+        self.draft.write_text(self.head + body, encoding='utf-8')
+        store({**old, 'draft_sha256': 'f' * 64})
+        stale = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        self.assertNotEqual(stale.get('review_status'), '待复核')
+        store(old)
+        self.assertEqual(self.draft.read_text(encoding='utf-8'), self.head + body)
+        # New independent vote, not an automatic pass, binds the computed clean view.
+        current = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        new = {'id': 'story', 'date': STAMP, 'status': '通过', 'reviewer': '独立复核',
+               'draft_sha256': current['draft_sha256'], 'evidence_digest': self.digest,
+               'basis': current['anchor'] + '，已逐项核验此稿来源和事实内容',
+               'source_url': 'https://example.org/a', 'source_locator': '第一段'}
+        with patch.object(edition, 'load_evidence', return_value={'story': self.story}), \
+             patch('print_copy.write'):
+            copy_review.save(self.root, STAMP, new)
+        saved = json.loads(target.read_text(encoding='utf-8'))
+        self.assertEqual(saved['reader_sha256'], current['reader_sha256'])
+        after = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        self.assertEqual(after['status'], 'ready')
+        invalid = {**new, 'reader_sha256': '0' * 64}
+        with patch.object(edition, 'load_evidence', return_value={'story': self.story}), \
+             self.assertRaises(ValueError): copy_review.save(self.root, STAMP, invalid)
+
     def test_instruction_fields_remain_and_block_pack_compose(self):
         for label in ('标题：本期新闻', '导语：这里是导语', '写作说明：应先描述背景',
                       '编辑备注：核实数字', 'hed: 泄漏标题', 'evidence_digest: abc123'):

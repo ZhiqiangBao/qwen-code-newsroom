@@ -287,6 +287,18 @@ def save_evidence(root: Path, stamp: str, raw: str) -> dict:
             state["reserves"][sid] = reserve
         if stories.keys() & state["reserves"].keys():
             raise ValueError("已选稿件不能同时作为备选，请使用 reserve 接替")
+        # Check the combined submission and retained pool under the assignment
+        # lock. Repeated submission of the same reserve ID remains idempotent.
+        seen = {}
+        labels = {}
+        candidates = [(sid, story, "入选稿") for sid, story in stories.items()]
+        candidates += [(sid, record["story"], "备选") for sid, record in state["reserves"].items()]
+        for sid, story, label in candidates:
+            duplicate = duplicates_withdrawn(story, {"withdrawn": seen})
+            if duplicate:
+                raise ValueError(f"{label} {sid} 与{labels[duplicate]} {duplicate} 为同一事件及证据，请换题")
+            seen[sid] = {"story": story}
+            labels[sid] = label
         document.pop("recovery", None)
         if state["withdrawn"] or state["reserves"] or state["declined_reserves"]:
             document["recovery"] = state

@@ -948,6 +948,27 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
     heavy = [row["id"] for row in rows if row["ok"] and row["han"] >= 2500
              and row["body_chars"] <= 2800 and row.get("editorial_checks", {}).get("ok")
              and stories[row["id"]]["kind"] in {"分析", "深挖"}]
+    # A formally admitted short replacement may hand the heavy obligation to
+    # another open slot. Keep its already checked draft out of writer queues;
+    # this prospective obligation never counts as a completed heavy story.
+    handoff_ids, pending_heavy = set(), ""
+    try:
+        stamps = {Path(item["path"]).parent.name for item in items if item.get("path")}
+        stamp = next(iter(stamps)) if len(stamps) == 1 else ""
+        document = edition._read_evidence_document(root, stamp)
+        state = edition._recovery_state(document)
+        handoff_ids = {record.get("replacement_id") for record in state["withdrawn"].values()
+                       if isinstance(record, dict) and isinstance(record.get("story"), dict)
+                       and record["story"].get("kind") == "分析"}
+        slot = next((slot for slot in state["open_slots"] if slot.get("requires_heavy")
+                     and not slot.get("headline") and slot.get("kind") in {"普通", "深挖"}), None)
+        if slot:
+            pending_heavy = "slot:" + str(slot["withdrawn_id"])
+        else:
+            pending_heavy = next((sid for sid, story in stories.items() if sid not in handoff_ids
+                                  and story.get("kind") == "深挖" and _target(story) >= 2500), "")
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        pass
     reassignments = []
     for row in rows:
         sid = row["id"]
@@ -961,6 +982,14 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
             row["heavy_reassigned"] = True
             reassignments.append({"from_id": sid, "to_id": candidates[0],
                                   "reason": "另有正文预审合格成稿可独版，原分析保留为常规稿",
+                                  "body_chars": row["body_chars"], "han": row["han"],
+                                  "checks": row["editorial_checks"]})
+        elif (pending_heavy and sid in handoff_ids and story["kind"] == "分析" and row["target"] >= 2500
+              and row["han"] < 2500 and 350 <= row["body_chars"] <= 2800
+              and row.get("editorial_checks", {}).get("ok")):
+            row.update(ok=True, errors=[], heavy_reassigned=True, heavy_handoff_pending=True)
+            reassignments.append({"from_id": sid, "to_id": pending_heavy, "pending": True,
+                                  "reason": "已正式转交重稿职责；等待另一稿实收合格重稿",
                                   "body_chars": row["body_chars"], "han": row["han"],
                                   "checks": row["editorial_checks"]})
     errors = []

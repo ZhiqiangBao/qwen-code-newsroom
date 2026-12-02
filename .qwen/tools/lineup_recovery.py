@@ -6,6 +6,7 @@ The short assignment lock protects a single atomic change of the selected lineup
 from __future__ import annotations
 
 import copy
+import difflib
 import json
 import os
 import re
@@ -43,20 +44,52 @@ def _reference_keys(story: dict) -> set[tuple[str, str, str]]:
             if not isinstance(ref, dict):
                 continue
             url = sources.get(ref.get("source"), "")
-            locator, excerpt = _normalized(ref.get("locator")), _normalized(ref.get("excerpt"))
+            locator = _normalized(ref.get("locator"))
+            excerpt = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(ref.get("excerpt") or "")).casefold()).strip()
             if url and locator and excerpt:
                 keys.add((url, locator, excerpt))
     return keys
 
 
-def duplicates_withdrawn(story: dict, state: dict) -> str:
-    """Find a retired story by its event/evidence, including paraphrased resubmissions.
+def _reference_matches(left: set, right: set) -> tuple[list, list]:
+    """Match quotations only within the same original URL, once per citation."""
+    candidates = []
+    for url, locator, excerpt in left:
+        for other_url, other_locator, other_excerpt in right:
+            if url != other_url:
+                continue
+            shorter = min(len(excerpt), len(other_excerpt))
+            ratio = difflib.SequenceMatcher(None, excerpt, other_excerpt, autojunk=False).ratio()
+            numeric_a = set(re.findall(r"\d+(?:\.\d+)?", excerpt))
+            numeric_b = set(re.findall(r"\d+(?:\.\d+)?", other_excerpt))
+            numbers = {n for n in numeric_a & numeric_b if len(n.replace(".", "")) >= 2
+                       and not (n.isdigit() and len(n) == 4 and 1900 <= int(n) <= 2100)}
+            distinct_magnitude = any("." in n or (n.isdigit() and int(n) >= 100) for n in numbers)
+            exact_or_overlap = shorter >= 16 and (excerpt in other_excerpt or other_excerpt in excerpt or ratio >= .8)
+            numeric = len(numbers) >= 2 and distinct_magnitude
+            if exact_or_overlap or numeric:
+                candidates.append((exact_or_overlap, ratio, len(numbers),
+                                   (url, locator, excerpt), (other_url, other_locator, other_excerpt), numbers))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    used_left, used_right, matched, numbered = set(), set(), [], []
+    for overlap, _, _, a, b, numbers in candidates:
+        if a in used_left or b in used_right:
+            continue
+        used_left.add(a); used_right.add(b)
+        matched.append((a, b))
+        if len(numbers) >= 2 and any("." in n or (n.isdigit() and int(n) >= 100) for n in numbers):
+            numbered.append((a, b, numbers))
+    return matched, numbered
 
-    Besides the original exact-title/facts rule, a story within two calendar days
-    is a duplicate when at least three distinct source/locator/excerpt references
-    across at least two locations match and make up at least half of each story's references.
-    The proportion guard avoids blocking unrelated reports merely because they
-    reuse a few common background citations.
+
+def duplicates_withdrawn(story: dict, state: dict) -> str:
+    """Identify near-date resubmissions using source URLs and cited evidence.
+
+    Preserve the historical exact rule. For reworded citations require either
+    three matches across two locations covering half of each story, or, for a
+    short news item versus a longer analysis, two specific numeric comparisons
+    from different originals covering half of the shorter item's citations.
+    Common source domains, names and model titles alone never satisfy this rule.
     """
     title = _normalized(story.get("title"))
     sources = _source_keys(story)
@@ -81,12 +114,21 @@ def duplicates_withdrawn(story: dict, state: dict) -> str:
         if day is None or abs((day - old_day).days) > 2:
             continue
         old_references = _reference_keys(old)
-        shared = references & old_references
-        if (len(shared) >= 3 and len({(url, locator) for url, locator, _ in shared}) >= 2
-                and len(shared) * 2 >= len(references)
-                and len(shared) * 2 >= len(old_references)):
+        matched, numbered = _reference_matches(references, old_references)
+        locations = {(a[0], a[1]) for a, _ in matched}
+        if (len(matched) >= 3 and len(locations) >= 2 and len(matched) * 2 >= len(references)
+                and len(matched) * 2 >= len(old_references)):
+            return sid
+        if (len(numbered) >= 2 and len({a[0] for a, _, _ in numbered}) >= 2
+                and len(numbered) * 2 >= min(len(references), len(old_references))):
             return sid
     return ""
+
+
+def _duplicates_active(story: dict, document: dict) -> str:
+    selected = {row["id"]: {"story": row} for row in document.get("stories", [])
+                if isinstance(row, dict) and row.get("id") != story.get("id")}
+    return duplicates_withdrawn(story, {"withdrawn": selected})
 
 
 def _draft_path(root: Path, stamp: str, sid: str) -> Path:
@@ -305,7 +347,8 @@ def _fill(root: Path, stamp: str, document: dict, state: dict, created: list) ->
     for slot in list(state["open_slots"]):
         choices = []
         for sid, record in state["reserves"].items():
-            if sid in active or sid in state["withdrawn"] or duplicates_withdrawn(record["story"], state):
+            if (sid in active or sid in state["withdrawn"] or duplicates_withdrawn(record["story"], state)
+                    or _duplicates_active(record["story"], document)):
                 continue
             handoff = _heavy_handoff(slot, record, state["open_slots"])
             if not _eligible(slot, record) and handoff is None:
@@ -386,8 +429,11 @@ def _commit(root: Path, stamp: str, document: dict, state: dict, created: list) 
         raise
 
 
-def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withdrawn_id: str = "", closed: list | None = None) -> dict:
+def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withdrawn_id: str = "", closed: list | None = None,
+            document: dict | None = None) -> dict:
     first = replacements[0] if replacements else {}
+    duplicates = {sid: duplicates_withdrawn(item["story"], state) or _duplicates_active(item["story"], document or {})
+                  for sid, item in state["reserves"].items()}
     return {"ok": True, "date": stamp, "changed": changed, "withdrawn_id": withdrawn_id or first.get("withdrawn_id", ""),
             "replacement_id": first.get("replacement_id", ""), "replacements": replacements,
             "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": copy.deepcopy(state["open_slots"]),
@@ -400,11 +446,12 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
             "reserve_details": [{"id": sid, "title": item["story"]["title"],
                                  "line": item["story"]["line"], "kind": item["story"]["kind"],
                                  "draft_ready": item.get("draft") is not None,
+                                 "duplicate_of": duplicates[sid],
                                  "compatible_slots": [slot["withdrawn_id"] for slot in state["open_slots"]
-                                                      if not duplicates_withdrawn(item["story"], state) and _eligible(slot, item)],
+                                                      if not duplicates[sid] and _eligible(slot, item)],
                                  "needs_copy_for": [slot["withdrawn_id"] for slot in state["open_slots"]
                                                     if slot.get("requires_draft") and item.get("draft") is None
-                                                    and not duplicates_withdrawn(item["story"], state)
+                                                    and not duplicates[sid]
                                                     and (_eligible(slot, {**item, "draft": "待生成合格稿"})
                                                          or _heavy_handoff(slot, {**item, "draft": "待生成合格稿",
                                                                                   "draft_quality": {"han": 0}}, state["open_slots"]) is not None)]}
@@ -428,7 +475,7 @@ def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
                 _commit(root, stamp, document, state, [])
             previous = state["withdrawn"][story_id].get("replacement_id", "")
             replacements = ([{"withdrawn_id": story_id, "replacement_id": previous}] if previous else [])
-            result = _result(stamp, state, replacements, changed=False, withdrawn_id=story_id)
+            result = _result(stamp, state, replacements, changed=False, withdrawn_id=story_id, document=document)
             result["layout_stale"] = status(root, stamp)["layout_stale"]
             return result
         story = stories.get(story_id)
@@ -453,7 +500,7 @@ def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
                 if path.is_file() and path.read_bytes() == data:
                     path.unlink()
             raise
-        return _result(stamp, state, replacements, changed=True, withdrawn_id=story_id, closed=closed)
+        return _result(stamp, state, replacements, changed=True, withdrawn_id=story_id, closed=closed, document=document)
 
 
 def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> dict:
@@ -478,10 +525,13 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
                         raise ValueError(f"备选 {sid} 已接替但稿件不同，请按正常写稿流程处理")
                 if rebalanced:
                     _commit(root, stamp, document, state, [])
-                result = _result(stamp, state, [{"withdrawn_id": previous, "replacement_id": sid}], changed=False)
+                result = _result(stamp, state, [{"withdrawn_id": previous, "replacement_id": sid}], changed=False, document=document)
                 result["layout_stale"] = status(root, stamp)["layout_stale"]
                 return result
             raise ValueError(f"备选 {sid} 已入选，不得重复提交")
+        duplicate_active = _duplicates_active(record["story"], document)
+        if duplicate_active:
+            raise ValueError(f"备选 {sid} 与已入选稿 {duplicate_active} 使用同一事件及证据，不得重复入选")
         retired = duplicates_withdrawn(record["story"], state)
         if retired:
             raise ValueError(f"备选 {sid} 与已撤稿 {retired} 为同一事件及证据，不得换 ID 重新入选")
@@ -504,7 +554,7 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
                 if path.is_file() and path.read_bytes() == data:
                     path.unlink()
             raise
-        return _result(stamp, state, replacements, changed=bool(replacements or closed), closed=closed)
+        return _result(stamp, state, replacements, changed=bool(replacements or closed), closed=closed, document=document)
 
 
 def _exhausted(root: Path, stamp: str, sid: str) -> tuple[bool, str]:
@@ -558,12 +608,20 @@ def reconcile(root: Path, stamp: str) -> dict:
         document = edition._read_evidence_document(root, stamp)
         state = edition._recovery_state(document)
         rebalanced = _balance_heavy(root, stamp, document, state)
+        retired_duplicates = []
+        for sid, record in list(state["reserves"].items()):
+            duplicate = duplicates_withdrawn(record["story"], state) or _duplicates_active(record["story"], document)
+            if duplicate:
+                state["declined_reserves"][sid] = {"story": copy.deepcopy(record["story"]),
+                                                    "reason": f"与已入选或已退稿 {duplicate} 为同一事件及证据"}
+                del state["reserves"][sid]
+                retired_duplicates.append(sid)
         created = []
         try:
             replacements = _fill(root, stamp, document, state, created)
             closed = _close_surplus(root, stamp, document, state)
             changed = bool(replacements or closed)
-            if changed or rebalanced:
+            if changed or rebalanced or retired_duplicates:
                 _commit(root, stamp, document, state, created)
         except BaseException:
             for path, data in reversed(created):
@@ -572,7 +630,7 @@ def reconcile(root: Path, stamp: str) -> dict:
             raise
         if not changed:
             return status(root, stamp)
-        return _result(stamp, state, replacements, changed=True, closed=closed)
+        return _result(stamp, state, replacements, changed=True, closed=closed, document=document)
 
 
 def status(root: Path, stamp: str) -> dict:
@@ -583,7 +641,7 @@ def status(root: Path, stamp: str) -> dict:
     document = edition._read_evidence_document(root, stamp)
     state = edition._recovery_state(document)
     _balance_heavy(root, stamp, document, state)
-    result = _result(stamp, state, [], changed=False)
+    result = _result(stamp, state, [], changed=False, document=document)
     if state["withdrawn"]:
         try:
             edition.require_current_layout(root, stamp)

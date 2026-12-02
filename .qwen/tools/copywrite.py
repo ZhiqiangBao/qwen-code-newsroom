@@ -404,7 +404,8 @@ def _independent_fact_groups(story: dict) -> list[list[int]]:
     return [sorted(group) for group in groups]
 
 
-def _segmented_revision(story: dict, system: str, role: str, primary: str, routes: set[str], target: int) -> tuple[dict, dict]:
+def _segmented_revision(story: dict, system: str, role: str, primary: str, routes: set[str], target: int,
+                        *, allow_short_analysis: bool = False) -> tuple[dict, dict]:
     """One bounded independent-fact rewrite; never reuse a paragraph to fill space."""
     groups = _independent_fact_groups(story)
     receipt = {"method": "segmented_evidence_revision", "route_key": primary,
@@ -495,7 +496,10 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                         "error": "分段存在重复或高度相似段落", "action": _advice(story)}, receipt
     body = "\n\n".join(sections)
     quality = _body_quality(story, body, target)
-    if not quality["ok"] or quality["body_chars"] > 2800:
+    short_ok = (allow_short_analysis and story["kind"] == "分析" and 350 <= quality["body_chars"] <= 2800
+                and quality["han"] < 2500 and len(paragraphs) >= 3
+                and _body_quality(story, body, 350)["ok"])
+    if (not quality["ok"] and not short_ok) or quality["body_chars"] > 2800:
         receipt["failure"] = {"reason": "合稿字数不达标", "chars": quality["body_chars"], "han": quality["han"]}
         return {"ok": False, "id": story["id"], "code": "segmented_length",
                 "error": "分段合稿未达到重稿汉字下限或超过单版上限", "quality": quality,
@@ -504,7 +508,8 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
 
 
 def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_chars: int = 0,
-                 recovery: bool = False, exclude_routes: set[str] | None = None) -> dict:
+                 recovery: bool = False, exclude_routes: set[str] | None = None,
+                 *, allow_short_analysis: bool = False) -> dict:
     """Generate from a validated single evidence record without writing a file."""
     slug = story["id"]
     kind = story["kind"]
@@ -564,7 +569,8 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             # Second editorial round: the denied backup did not produce text.
             # Confine the single replacement request to the previously working route.
             if kind in {"分析", "深挖"} and target >= 2500:
-                result, receipt = _segmented_revision(story, sys, role, primary, routes, target)
+                result, receipt = _segmented_revision(story, sys, role, primary, routes, target,
+                                                      allow_short_analysis=allow_short_analysis)
             else:
                 rewrite = messages + [{"role": "user", "content": (
                     "改用证据组织式独立修订：逐项梳理已核事实之间的时间顺序、对照关系和具名出处，"
@@ -615,7 +621,13 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
         if kind in {"分析", "深挖"} and len(re.split(r"\n\s*\n", body.strip())) < 3:
             issues.append("请用不同段落交代变化、证据与尚不能确认的部分")
         quality = _body_quality(story, body, target)
-        issues.extend(quality["errors"])
+        short_ok = (allow_short_analysis and kind == "分析" and not issues
+                    and 350 <= quality["body_chars"] <= 2800 and quality["han"] < 2500
+                    and _body_quality(story, body, 350)["ok"])
+        if short_ok:
+            quality = {**_body_quality(story, body, 350), "short_analysis": True, "requested_target": target}
+        else:
+            issues.extend(quality["errors"])
         if minimum_chars and quality["body_chars"] < minimum_chars:
             issues.append(f"返工正文须超过原稿，至少 {minimum_chars} 字")
         filler = STYLE_RE.search(public)
@@ -703,20 +715,26 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
                     quality = lineup_recovery._draft_check(story, existing)
                 except ValueError as exc:
                     return {"ok": False, "id": slug, "error": str(exc)}
-                suitable = [slot for slot in slots if lineup_recovery._eligible(slot,
-                            {"story": story, "draft": existing, "draft_quality": quality})]
+                candidate = {"story": story, "draft": existing, "draft_quality": quality}
+                suitable = [slot for slot in slots if lineup_recovery._eligible(slot, candidate)
+                            or lineup_recovery._heavy_handoff(slot, candidate, slots) is not None]
                 if not suitable:
                     return {"ok": False, "id": slug, "code": "no_compatible_slot", "error": "现有备稿不适合待补版位"}
                 return {"ok": True, "id": slug, "story": story, "draft": existing,
                         "evidence_digest": edition.story_digest(story), "skipped": True}
             # This checks eligibility from the evidence and target only; actual
             # body counts must pass _eligible again after generation.
+            prospective = {"story": story, "draft": "待生成合格稿", "draft_quality": {"han": 0}}
             suitable = [slot for slot in slots if lineup_recovery._eligible(
-                {**slot, "requires_draft": False}, {"story": story})]
+                {**slot, "requires_draft": False}, {"story": story})
+                or lineup_recovery._heavy_handoff(slot, prospective, slots) is not None]
             if not suitable:
                 return {"ok": False, "id": slug, "code": "no_compatible_slot", "error": "备选体裁或证据不适合待补版位"}
             slot = suitable[0]
             target = 2600 if slot.get("requires_heavy") else (1000 if slot.get("headline") else _target(story))
+            prospective = {"story": story, "draft": "待生成合格稿", "draft_quality": {"han": 0}}
+            allow_short_analysis = any(lineup_recovery._heavy_handoff(candidate, prospective, slots) is not None
+                                       for candidate in suitable)
             digest = edition.story_digest(story)
         failure_dir = root / "desk" / "稿件" / stamp / ".copy-failures"
         state_path = failure_dir / f"{slug}.assignment.json"
@@ -757,7 +775,8 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
         signature = _writer_signature(story)
         _atomic_text(state_path, json.dumps({"attempts": attempts + 1, "route_key": previous_route,
                      "status": "in_flight"}, ensure_ascii=False))
-        result = _draft_story(root, story, chars=target, recovery=bool(attempts), exclude_routes=exclude)
+        result = _draft_story(root, story, chars=target, recovery=bool(attempts), exclude_routes=exclude,
+                              allow_short_analysis=allow_short_analysis)
         receipt = result.get("writer_receipt")
         if result.get("ok"):
             try:
@@ -773,7 +792,10 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
                     if not current or edition.story_digest(current) != digest or current_record.get("draft") is not None:
                         result = {"ok": False, "id": slug, "code": "obsolete", "error": "备选在写稿期间发生变化，已丢弃成稿"}
                     elif not any(lineup_recovery._eligible(slot, {"story": current, "draft": result["draft"],
-                                                                  "draft_quality": quality}) for slot in current_slots):
+                                                                  "draft_quality": quality})
+                                 or lineup_recovery._heavy_handoff(slot, {"story": current, "draft": result["draft"],
+                                                                         "draft_quality": quality}, current_slots) is not None
+                                 for slot in current_slots):
                         result = {"ok": False, "id": slug, "code": "obsolete", "error": "待补版位在写稿期间已变化，备稿不再适用"}
                     else:
                         result.update(story=current, evidence_digest=digest, draft_quality=quality)

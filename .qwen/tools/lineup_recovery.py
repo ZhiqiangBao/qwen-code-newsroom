@@ -11,9 +11,10 @@ import os
 import re
 import unicodedata
 from urllib.parse import urlsplit
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
+import catalog
 import copywrite
 import edition
 
@@ -30,19 +31,60 @@ def _source_keys(story: dict) -> set[tuple[str, str, str]]:
     return result
 
 
+def _reference_keys(story: dict) -> set[tuple[str, str, str]]:
+    """Resolve references through source IDs so renamed IDs cannot hide a match."""
+    sources = {source.get("id"): catalog.canonical_url(source.get("url") or "")
+               for source in story.get("sources", []) if isinstance(source, dict)}
+    keys = set()
+    for fact in story.get("facts", []):
+        if not isinstance(fact, dict):
+            continue
+        for ref in fact.get("refs", []):
+            if not isinstance(ref, dict):
+                continue
+            url = sources.get(ref.get("source"), "")
+            locator, excerpt = _normalized(ref.get("locator")), _normalized(ref.get("excerpt"))
+            if url and locator and excerpt:
+                keys.add((url, locator, excerpt))
+    return keys
+
+
 def duplicates_withdrawn(story: dict, state: dict) -> str:
-    """Return the retired ID when a renamed candidate repeats the same event and evidence."""
+    """Find a retired story by its event/evidence, including paraphrased resubmissions.
+
+    Besides the original exact-title/facts rule, a story within two calendar days
+    is a duplicate when at least three distinct source/locator/excerpt references
+    across at least two locations match and make up at least half of each story's references.
+    The proportion guard avoids blocking unrelated reports merely because they
+    reuse a few common background citations.
+    """
     title = _normalized(story.get("title"))
     sources = _source_keys(story)
     facts = {_normalized(fact.get("text")) for fact in story.get("facts", [])}
+    references = _reference_keys(story)
+    try:
+        day = date.fromisoformat(story.get("event_date") or "")
+    except (TypeError, ValueError):
+        day = None
     for sid, saved in {**state.get("withdrawn", {}), **state.get("declined_reserves", {})}.items():
         old = saved.get("story", {})
-        if old.get("event_date") != story.get("event_date"):
-            continue
         old_sources = _source_keys(old)
         old_facts = {_normalized(fact.get("text")) for fact in old.get("facts", [])}
-        if ((title == _normalized(old.get("title")) and (bool(sources & old_sources) or facts == old_facts))
-                or (sources == old_sources and facts == old_facts)):
+        if old.get("event_date") == story.get("event_date"):
+            if ((title == _normalized(old.get("title")) and (bool(sources & old_sources) or facts == old_facts))
+                    or (sources == old_sources and facts == old_facts)):
+                return sid
+        try:
+            old_day = date.fromisoformat(old.get("event_date") or "")
+        except (TypeError, ValueError):
+            continue
+        if day is None or abs((day - old_day).days) > 2:
+            continue
+        old_references = _reference_keys(old)
+        shared = references & old_references
+        if (len(shared) >= 3 and len({(url, locator) for url, locator, _ in shared}) >= 2
+                and len(shared) * 2 >= len(references)
+                and len(shared) * 2 >= len(old_references)):
             return sid
     return ""
 
@@ -164,13 +206,15 @@ def _balance_heavy(root: Path, stamp: str, document: dict, state: dict) -> bool:
                 if quality["han"] >= 2500:
                     covered = True
                     break
+                # A completed short draft cannot satisfy a prospective target.
+                continue
             except (OSError, UnicodeError, ValueError):
                 pass
         if copywrite._target(story) >= 2500:
             covered = True
             break
-    eligible = [slot for slot in slots if slot.get("kind") in {"分析", "深挖"}
-                or (slot.get("kind") == "普通" and not slot.get("headline"))]
+    eligible = [slot for slot in slots if slot.get("kind") == "分析"
+                or (slot.get("kind") in {"普通", "深挖"} and not slot.get("headline"))]
     chosen = None if covered or not eligible else min(
         enumerate(eligible), key=lambda pair: (pair[1].get("kind") != "分析", pair[0]))[1]
     changed = False
@@ -244,19 +288,32 @@ def _materialize_draft(root: Path, stamp: str, record: dict, created: list[tuple
     created.append((path, data))
 
 
+def _heavy_handoff(slot: dict, record: dict, slots: list[dict]) -> dict | None:
+    """Allow a finished short analysis only if another inner slot can own the heavy."""
+    quality = record.get("draft_quality") or {}
+    if (slot.get("kind") != "分析" or not slot.get("requires_heavy")
+            or record.get("story", {}).get("kind") != "分析" or record.get("draft") is None
+            or quality.get("han", 0) >= 2500 or not _eligible({**slot, "requires_heavy": False}, record)):
+        return None
+    return next((other for other in slots if other is not slot and not other.get("headline")
+                 and other.get("kind") in {"普通", "深挖"}), None)
+
+
 def _fill(root: Path, stamp: str, document: dict, state: dict, created: list) -> list[dict]:
     replacements = []
     active = {story["id"] for story in document["stories"]}
     for slot in list(state["open_slots"]):
         choices = []
         for sid, record in state["reserves"].items():
-            if (sid in active or sid in state["withdrawn"] or duplicates_withdrawn(record["story"], state)
-                    or not _eligible(slot, record)):
+            if sid in active or sid in state["withdrawn"] or duplicates_withdrawn(record["story"], state):
+                continue
+            handoff = _heavy_handoff(slot, record, state["open_slots"])
+            if not _eligible(slot, record) and handoff is None:
                 continue
             story = record["story"]
             choices.append((record.get("draft") is None, story["line"] != slot["line"],
-                            story["kind"] != slot["kind"], sid, record))
-        for _, _, _, sid, record in sorted(choices, key=lambda row: row[:4]):
+                            story["kind"] != slot["kind"], sid, record, handoff))
+        for _, _, _, sid, record, handoff in sorted(choices, key=lambda row: row[:4]):
             try:
                 _materialize_draft(root, stamp, record, created)
             except (OSError, ValueError):
@@ -264,6 +321,8 @@ def _fill(root: Path, stamp: str, document: dict, state: dict, created: list) ->
             document["stories"].append(copy.deepcopy(record["story"]))
             active.add(sid)
             state["open_slots"].remove(slot)
+            if handoff is not None:
+                handoff["requires_heavy"] = True
             state["withdrawn"][slot["withdrawn_id"]]["replacement_id"] = sid
             del state["reserves"][sid]
             replacements.append({"withdrawn_id": slot["withdrawn_id"], "replacement_id": sid,
@@ -333,7 +392,11 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
             "replacement_id": first.get("replacement_id", ""), "replacements": replacements,
             "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": copy.deepcopy(state["open_slots"]),
             "reserve_ids": sorted(state["reserves"]),
-            "declined_reserves": copy.deepcopy(state.get("declined_reserves", {})),
+            "declined_reserves": {sid: {"id": sid, "title": record.get("story", {}).get("title", ""),
+                                          "line": record.get("story", {}).get("line", ""),
+                                          "kind": record.get("story", {}).get("kind", ""),
+                                          "reason": record.get("reason", "")}
+                                  for sid, record in sorted(state.get("declined_reserves", {}).items())},
             "reserve_details": [{"id": sid, "title": item["story"]["title"],
                                  "line": item["story"]["line"], "kind": item["story"]["kind"],
                                  "draft_ready": item.get("draft") is not None,
@@ -342,7 +405,9 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
                                  "needs_copy_for": [slot["withdrawn_id"] for slot in state["open_slots"]
                                                     if slot.get("requires_draft") and item.get("draft") is None
                                                     and not duplicates_withdrawn(item["story"], state)
-                                                    and _eligible(slot, {**item, "draft": "待生成合格稿"})]}
+                                                    and (_eligible(slot, {**item, "draft": "待生成合格稿"})
+                                                         or _heavy_handoff(slot, {**item, "draft": "待生成合格稿",
+                                                                                  "draft_quality": {"han": 0}}, state["open_slots"]) is not None)]}
                                 for sid, item in sorted(state["reserves"].items())],
             "next": (("该席位已连续失败，请提交已有完整合格成稿的备选 reserve，或待其余稿满足整期条件后裁位。"
                        if any(slot.get("requires_draft") for slot in state["open_slots"]) else

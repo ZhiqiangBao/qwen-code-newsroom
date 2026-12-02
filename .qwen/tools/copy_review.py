@@ -30,6 +30,12 @@ def _resolved_production_only(record: dict, edits: list[dict]) -> bool:
     if not match:
         return False
     remaining = match.group(1)
+    removed = [str(edit.get('before') or '') for edit in edits]
+    for quote in re.findall(r'『([^』]*)』', remaining):
+        reference = quote.strip()
+        if (reference not in removed and not any(reference and reference in item for item in removed)
+                and not (reference.startswith('正文 ') and 'anchor' in remaining.lower())):
+            return False
     plain = re.sub(r'『[^』]*』|《[^》]*》', '', remaining)
     if re.search(r'事实|数字|数据|日期|时间|引语|人物|错|不符|不实|不准确|缺少|缺失|无依据|未经证实|捏造|矛盾|误导|侵权|出处不明|推断|失真|夸大|虚假|证据|争议|归因', plain):
         return False

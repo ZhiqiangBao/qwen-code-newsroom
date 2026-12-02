@@ -88,6 +88,10 @@ class CopyMarkup(unittest.TestCase):
         store(mixed)
         row_mixed = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
         self.assertEqual(row_mixed['review_status'], '硬伤')
+        quoted = {**old, 'basis': old['basis'].replace('同一条', '『关键事实错误』以及同一条')}
+        store(quoted)
+        quoted_row = copy_review._detail(self.root, STAMP, 'story', {'story': self.story}, entry)
+        self.assertEqual(quoted_row['review_status'], '硬伤')
         two_body = '正文\n\n第一段事实内容充足。' + credit + '\n\n第二段事实内容充足。' + credit
         self.draft.write_text(self.head + two_body, encoding='utf-8')
         store({**old, 'draft_sha256': hashlib.sha256(self.draft.read_bytes()).hexdigest()})

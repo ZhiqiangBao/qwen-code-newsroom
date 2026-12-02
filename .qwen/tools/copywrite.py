@@ -27,7 +27,8 @@ def count_chars(text: str) -> int:
 
 def _target(story: dict) -> int:
     nominal = {"快讯": 140, "普通": 550, "深挖": 1400, "分析": 2600, "评论": 900}[story["kind"]]
-    return story.get("target_chars") or min(nominal, max(120, 120 * len(story["facts"])))
+    view, _ = _reportable_evidence(story)
+    return story.get("target_chars") or min(nominal, max(120, 120 * len(view["facts"])))
 
 
 def _body_quality(story: dict, body: str, target: int | None = None) -> dict:
@@ -46,9 +47,10 @@ def _body_quality(story: dict, body: str, target: int | None = None) -> dict:
 
 
 def _evidence_status(story: dict) -> dict:
-    facts = story.get("facts") or []
+    view, _ = _reportable_evidence(story)
+    facts = view["facts"]
     refs = [ref for fact in facts for ref in fact.get("refs") or []]
-    return {"facts": len(facts), "sources": len(story.get("sources") or []), "refs": len(refs),
+    return {"facts": len(facts), "sources": len({ref.get("source") for ref in refs if ref.get("source")}), "refs": len(refs),
             "located_refs": sum(bool(str(ref.get("locator") or "").strip()) for ref in refs),
             "excerpt_refs": sum(bool(str(ref.get("excerpt") or "").strip()) for ref in refs)}
 
@@ -126,6 +128,17 @@ COT_RE = re.compile(
 )
 
 
+def _output_markers(text: str) -> list[dict]:
+    """Keep only matched diagnostic markers, never surrounding article text."""
+    markers = []
+    for category, pattern in (("internal", edition.INTERNAL), ("writing_process", COT_RE), ("filler", STYLE_RE)):
+        for match in pattern.finditer(text):
+            marker = {"type": category, "marker": match.group(1) if category == "filler" else match.group(0)}
+            if marker not in markers:
+                markers.append(marker)
+    return markers
+
+
 def _writer_brief(root: Path) -> str:
     path = root / "rules" / "prose.md"
     if not path.is_file():
@@ -187,6 +200,8 @@ def _save_writer_receipt(root: Path, stamp: str, slug: str, result: dict) -> Non
         rows = []
     rows.append({"method": receipt.get("method"), "route_key": receipt.get("route_key"),
                  "fallback_cause": receipt.get("fallback_cause"), "fact_groups": receipt.get("fact_groups"),
+                 "excluded_evidence": receipt.get("excluded_evidence"),
+                 "output_issues": receipt.get("output_issues"),
                  "segments": receipt.get("segments"), "failure": receipt.get("failure"),
                  "outcome": "success" if result.get("ok") else result.get("code") or "content_failed"})
     _atomic_text(path, json.dumps(rows, ensure_ascii=False, indent=2))
@@ -314,8 +329,42 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
                     result.update(cause=result.get("code") or "", code="replace_story", action="写手与改派均未达标，请撤稿或换题。")
         return result
 
+def _internal_evidence_type(text: str) -> str:
+    if re.search(r"本报.{0,20}(?:未能|无法|未曾|未获取|没有)(?:从|直接|查|获取|找到|打开|核实|取得)", text):
+        return "本报取材缺项"
+    if re.search(r"未获取|未取得原文|未找到原文|无法打开原文", text):
+        return "未取得材料"
+    if edition.INTERNAL.search(text):
+        return "编辑过程标记"
+    return ""
+
+
+def _reportable_evidence(story: dict) -> tuple[dict, list[dict]]:
+    """Build a non-mutating view; never send internal notes as facts or excerpts."""
+    facts, excluded = [], []
+    for position, fact in enumerate(story.get("facts") or [], 1):
+        number = fact.get("_original_index", position)
+        reason = _internal_evidence_type(str(fact.get("text") or ""))
+        if reason:
+            excluded.append({"fact": number, "type": reason})
+            continue
+        refs = []
+        for ref in fact.get("refs") or []:
+            reason = _internal_evidence_type(" ".join(str(ref.get(k) or "") for k in ("locator", "excerpt")))
+            if reason:
+                excluded.append({"fact": number, "type": reason, "part": "reference"})
+            else:
+                refs.append(ref)
+        if refs:
+            facts.append({**fact, "refs": refs, "_original_index": number})
+        else:
+            excluded.append({"fact": number, "type": "无可报道引用"})
+    return {**story, "facts": facts}, excluded
+
+
 def _independent_fact_groups(story: dict) -> list[list[int]]:
     """Partition distinct facts without placing the same evidence in two groups."""
+    story, _ = _reportable_evidence(story)
     unique = []
     seen = []
     for index, fact in enumerate(story.get("facts") or []):
@@ -359,7 +408,7 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
     """One bounded independent-fact rewrite; never reuse a paragraph to fill space."""
     groups = _independent_fact_groups(story)
     receipt = {"method": "segmented_evidence_revision", "route_key": primary,
-               "fallback_cause": "reassignment_denied", "fact_groups": [[i + 1 for i in group] for group in groups]}
+               "fallback_cause": "reassignment_denied", "fact_groups": [[story["facts"][i].get("_original_index", i + 1) for i in group] for group in groups]}
     if not groups:
         return {"ok": False, "id": story["id"], "code": "insufficient_evidence",
                 "error": "互异事实或独立证据不足以支撑有界分段重稿",
@@ -376,7 +425,7 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
             for ref in fact["refs"]:
                 source = sources[ref["source"]]
                 refs.append(f"来源：{source['name']}；原文：{source.get('url') or ''}；定位：{ref['locator']}；摘录：{ref['excerpt']}")
-            facts.append(f"事实 {index + 1}：{fact['text']}\n" + "\n".join(refs))
+            facts.append(f"事实 {fact.get('_original_index', index + 1)}：{fact['text']}\n" + "\n".join(refs))
         written = sum(count_chars(section) for section in sections)
         han_written = sum(len(re.findall(r"[\u4e00-\u9fff]", section)) for section in sections)
         remaining_target = max(0, min(max(target, 2500), 2800) - written)
@@ -387,7 +436,7 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                   f"全篇尚需至少 {remaining_han} 个汉字，剩余总篇幅上限 {max(0, 2800 - written)} 字，"
                   "请为后续事实组保留必要空间。仅围绕本组事实，逐项归属来源，"
                   "解释只使用本组可核事实，不写总起或结语，不猜测其他组内容。"
-                  "不要标题、代码围栏或 YAML；资料不足时停写，不要重复或编造。\n" + "\n".join(facts))
+                  "不要标题、代码围栏或 YAML；资料不足时停写，不要重复或编造，不得从材料缺口推断事实。\n" + "\n".join(facts))
         messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         record = {"group": number, "budget": budget, "attempts": []}
         receipt["segments"].append(record)
@@ -425,15 +474,14 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                 reasons.append("含套话")
             record["attempts"].append({"chars": count_chars(body),
                                        "han": len(re.findall(r"[\u4e00-\u9fff]", body)),
-                                       "reasons": reasons})
+                                       "reasons": reasons, "markers": _output_markers(body)})
             if not reasons:
                 break
             if attempt:
                 receipt["failure"] = {"group": number, "reason": "；".join(reasons)}
                 return {"ok": False, "id": story["id"], "code": "segmented_invalid",
                         "error": f"第 {number} 组：" + "；".join(reasons), "action": _advice(story)}, receipt
-            messages += [{"role": "assistant", "content": response.get("text") or ""},
-                         {"role": "user", "content": "请仅清理本组输出问题：" + "；".join(reasons)
+            messages += [{"role": "user", "content": "请根据原始事实重新写本组，避免以下问题：" + "；".join(reasons)
                           + "。保留已核事实和来源，不增补、重复或凑字；只输出正文。"}]
         sections.append(body)
     paragraphs = [(number, re.sub(r"[^\w\u4e00-\u9fff]", "", paragraph).casefold())
@@ -464,6 +512,11 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     title = story["title"]
     source_path = story.get("source") or ""
     target = chars or _target(story)
+    original_story = story
+    story, excluded = _reportable_evidence(story)
+    if not story["facts"]:
+        return {"ok": False, "id": slug, "code": "insufficient_evidence", "error": "没有可报道且有引用的事实",
+                "writer_receipt": {"method": "evidence_view", "excluded_evidence": excluded}}
     source_records = {source["id"]: source for source in story["sources"]}
     facts = []
     for index, fact in enumerate(story["facts"], 1):
@@ -472,13 +525,13 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             source = source_records[ref["source"]]
             references.append(f"  来源：{source['name']}；原文：{source.get('url') or ''}；"
                               f"定位：{ref['locator']}；摘录：{ref['excerpt']}")
-        facts.append(f"事实 {index}：{fact['text']}\n" + "\n".join(references))
+        facts.append(f"事实 {fact['_original_index']}：{fact['text']}\n" + "\n".join(references))
     sources = "\n".join("- " + source["name"] for source in story["sources"])
     analysis = ""
     if kind == "分析":
-        analysis = ("\n分析问题：" + str(story.get("question") or "")
-                    + "\n对照基线：" + str(story.get("baseline") or "")
-                    + "\n证据局限：" + str(story.get("limit") or "")
+        analysis = ("\n分析问题：" + (str(story.get("question") or "") if not _internal_evidence_type(str(story.get("question") or "")) else "")
+                    + "\n对照基线：" + (str(story.get("baseline") or "") if not _internal_evidence_type(str(story.get("baseline") or "")) else "")
+                    + "\n证据局限：" + (str(story.get("limit") or "") if not _internal_evidence_type(str(story.get("limit") or "")) else "")
                     + "\n区分事实、推断和证据边界；明确对照与不确定性，不能补造事实。")
     if kind in {"分析", "深挖"} and target >= 2500:
         analysis += "\n按重稿撰写。正文至少 2500 个汉字，围绕时间线、多方具名材料和可比数字展开。材料不足时停在已有事实。"
@@ -487,7 +540,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     user = (f"栏目：{line}\n体裁：{kind}\n标题：{title}\n篇幅参考 {target} 字。"
             "写完证据就收笔。禁止以『分析人士』『市场关注』添加证据未载明的说法。"
             "逐条事实按其下方对应来源、定位和摘录核对与归属；摘录用于核实对应事实，不得将摘录中的其他内容当作已核事实。"
-            "来源不支持或篇幅所需事实不足时停写并交编辑补证，不能猜测或凑字数。"
+            "来源不支持或篇幅所需事实不足时停写并交编辑补证，不能猜测或凑字数；不得从材料缺口推断事实。"
             "每段注明具体出处，避免路标套话，保留原有引语的准确含义。快讯只写一条消息。\n已核事实：\n" + "\n".join(facts)
             + "\n来源：\n" + sources + analysis
             + "\n按格式输出：\n---\nkicker: 栏目\nhed: 标题\ndeck: 导语\nby: 本报综合\n---\n\n正文")
@@ -500,7 +553,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
         return (api.complete(msgs, role=role, exclude_routes=exclude_routes) if exclude_routes
                 else api.complete(msgs, role=role))
     result = complete(messages)
-    receipt = None
+    receipt = {"method": "evidence_view", "excluded_evidence": excluded} if excluded else None
     if recovery and result.get("code") == "reassignment_denied" and len(exclude_routes or ()) == 1:
         primary = next(iter(exclude_routes))
         try:
@@ -519,6 +572,8 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                 result = api.complete(rewrite, role=role, exclude_routes=routes - {primary})
                 receipt = {"method": "evidence_organized_revision", "route_key": primary,
                            "fallback_cause": "reassignment_denied"}
+            if receipt is not None and excluded:
+                receipt["excluded_evidence"] = excluded
             if result.get("ok") and result.get("route_key") != primary:
                 result = {"ok": False, "code": "writer_service_failure", "error": "无法确认回退写手线路"}
             elif not result.get("ok") and result.get("code") == "reassignment_denied":
@@ -568,6 +623,11 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             issues.append(f"删去『{filler.group(1)}』，以事实或具名解释替代")
         if kind == "快讯" and re.search(r"(?m)^##\s+", body):
             issues.append("快讯应为一条完整消息，不要列表")
+        markers = _output_markers(public)
+        if markers:
+            if receipt is None:
+                receipt = {"method": "evidence_view", "excluded_evidence": excluded}
+            receipt.setdefault("output_issues", []).append({"attempt": attempt + 1, "markers": markers})
         if not issues and not meta.get("hed"):
             if not title.strip():
                 issues.append("缺少已核标题")
@@ -575,12 +635,11 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                 meta["hed"] = title
         if not issues:
             break
-        if attempt or receipt:
+        if attempt or (receipt and receipt.get("method") != "evidence_view"):
             return finish({"ok": False, "id": slug, "error": "；".join(issues),
                     "quality": quality, "route_key": result.get("route_key") or "", "evidence": _evidence_status(story), "action": _advice(story)})
         # Keep the original evidence and editorial instructions in the retry.
-        result = complete(messages + [{"role": "assistant", "content": text},
-            {"role": "user", "content": "请重新组织事实，用可核对的时间线、比较和证据边界补足问题：" + "；".join(issues) + "。只能使用上面的事实与来源；材料不足时不要凑字数或编造。"}])
+        result = complete(messages + [{"role": "user", "content": "请重新组织事实，用可核对的时间线、比较和证据边界补足问题：" + "；".join(issues) + "。只能使用上面的事实与来源；材料不足时不要凑字数或编造。"}])
     def field(value: str) -> str:
         return re.sub(r"[\r\n]+", " ", str(value or "")).strip()
     hed = field(meta.get("hed") or title)
@@ -591,7 +650,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     n = count_chars(body)
     md = (f"---\nid: {field(slug)}\nline: {field(line)}\nkind: {field(kind)}\n"
           f"kicker: {kicker}\nhed: {hed}\ndeck: {deck}\nby: {by}\n"
-          f"via: {via}\nsource: {field(source_path)}\nevidence_digest: {edition.story_digest(story)}\n"
+          f"via: {via}\nsource: {field(source_path)}\nevidence_digest: {edition.story_digest(original_story)}\n"
           f"chars: {n}\n---\n\n{body.strip()}\n")
     return finish({"ok": True, "id": slug, "draft": md, "hed": hed, "line": line,
             "kind": kind, "chars": n, "target": target, "via": via, "quality": quality,

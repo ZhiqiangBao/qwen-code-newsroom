@@ -483,17 +483,25 @@ def validate_receipt(record: object, stamp: str, fingerprint: str, kind: str, ex
         raise ValueError('候选已改变，请重新检查')
     details = context['stories' if kind == '核稿' else 'figures']
     if kind == '核稿':
-        import source_archive
-        coverage = source_archive.evidence_report(root, stamp)
-        unresolved = []
-        for row in coverage["stories"]:
-            vote = items.get(row["id"])
-            if row["status"] == "missing" and isinstance(vote, dict) and vote.get("status") == "通过":
-                numbers = [str(fact["number"]) for fact in row["facts"] if fact["status"] == "missing"]
-                unresolved.append(f"{row['id']}（事实 {', '.join(numbers)}）")
-        if unresolved:
-            raise ValueError("核稿与已核实的原件缺口冲突：" + "、".join(unresolved)
-                             + "。取材工位按 source_status(date,id) 定向重取原件、补证或换题，再复验。")
+        projected = any(isinstance(item, dict) and 'preflight_evidence_digest' in item for item in items.values())
+        if projected:
+            # The client marker is only a discriminator, never evidence.  Read
+            # the signed local preflight and recheck the current article itself.
+            import copy_review
+            copy_review.verify_projection(root, stamp, context, items)
+        else:
+            # Historical, non-projected receipts retain their existing checks.
+            import source_archive
+            coverage = source_archive.evidence_report(root, stamp)
+            unresolved = []
+            for row in coverage["stories"]:
+                vote = items.get(row["id"])
+                if row["status"] == "missing" and isinstance(vote, dict) and vote.get("status") == "通过":
+                    numbers = [str(fact["number"]) for fact in row["facts"] if fact["status"] == "missing"]
+                    unresolved.append(f"{row['id']}（事实 {', '.join(numbers)}）")
+            if unresolved:
+                raise ValueError("核稿与已核实的原件缺口冲突：" + "、".join(unresolved)
+                                 + "。取材工位按 source_status(date,id) 定向重取原件、补证或换题，再复验。")
     observations = []
     for item_id, item in items.items():
         if not isinstance(item, dict) or item.get('status') not in {'通过', '硬伤', '待核'}:

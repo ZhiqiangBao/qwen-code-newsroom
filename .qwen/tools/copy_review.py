@@ -50,7 +50,7 @@ def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> di
     return current
 
 
-def inputs(root: Path, stamp: str, sid: str = '') -> dict:
+def inputs(root: Path, stamp: str, sid: str = '', *, include_originals: bool = True) -> dict:
     root = Path(root).resolve()
     stories = edition.load_evidence(root, stamp)
     items = {item['id']: item for item in copywrite._packed_items(root, stamp, stories)}
@@ -58,6 +58,25 @@ def inputs(root: Path, stamp: str, sid: str = '') -> dict:
         raise ValueError('该稿不在当前入选阵容')
     ids = [sid] if sid else list(stories)
     rows = {key: _detail(root, stamp, key, stories, items) for key in ids}
+    eligible = [key for key in ids if sid or rows[key]['status'] != 'ready'] if include_originals else []
+    if eligible:
+        import catalog
+        import source_archive
+        originals = source_archive.available_originals(root, stamp)
+        for key in eligible:
+            story = stories[key]
+            sources = {source['id']: source for source in story['sources']}
+            references = []
+            for number, fact in enumerate(story['facts'], 1):
+                for ref in fact['refs']:
+                    url = sources[ref['source']]['url']
+                    original = originals.get(catalog.canonical_url(url))
+                    references.append({'fact_number': number, 'fact': fact['text'], 'url': url,
+                                       'locator': ref['locator'], 'excerpt': ref['excerpt'],
+                                       'body_path': original['body_path'] if original else None,
+                                       'raw_path': original['raw_path'] if original else None,
+                                       'availability': '可打开' if original else '原件未留存或校验失败'})
+            rows[key]['evidence_refs'] = references
     return {'ok': True, 'date': stamp, 'drafts': rows,
             'pending_ids': [key for key, row in rows.items() if row['status'] != 'ready']}
 
@@ -90,7 +109,7 @@ def save(root: Path, stamp: str, record: dict) -> dict:
     sid = record.get('id') if isinstance(record, dict) else ''
     _record_path(root, stamp, sid)
     with edition.assignment_lock(root, stamp):
-        current = inputs(root, stamp, sid)['drafts'][sid]
+        current = inputs(root, stamp, sid, include_originals=False)['drafts'][sid]
         if 'draft_sha256' not in current:
             raise ValueError(current.get('reason') or '稿件不可预审')
         validate(record, stamp, current)
@@ -141,10 +160,39 @@ def _article_projection(document: str) -> dict:
     return parser.result()
 
 
+def verify_projection(root: Path, stamp: str, context: dict, items: dict) -> None:
+    """Recheck every projected vote against the local, current signed preflight."""
+    root = Path(root).resolve()
+    source = inputs(root, stamp, include_originals=False)
+    if source['pending_ids'] or set(source['drafts']) != set(context['stories']) or set(items) != set(source['drafts']):
+        raise ValueError('逐稿预审缺失、过期或与成报稿件不一致')
+    document = (root / 'desk' / '版面' / stamp / '候选' / 'index.html').read_text(encoding='utf-8')
+    projections = _article_projection(document)
+    stories = edition.load_evidence(root, stamp)
+    for sid, current in source['drafts'].items():
+        actual = context['stories'][sid]
+        local = json.loads(_record_path(root, stamp, sid).read_text(encoding='utf-8-sig'))
+        validate(local, stamp, current)
+        if local['status'] != '通过':
+            raise ValueError(f'稿件 {sid} 的预审未通过')
+        item = items[sid]
+        required = {'status': '通过', 'page': actual['page'], 'draft_sha256': current['draft_sha256'],
+                    'source_url': local['source_url'], 'source_locator': local['source_locator'],
+                    'basis': local['basis'], 'reviewer': local['reviewer'],
+                    'preflight_evidence_digest': current['evidence_digest']}
+        if not isinstance(item, dict) or any(item.get(key) != value for key, value in required.items()):
+            raise ValueError(f'稿件 {sid} 的投影回执与实际预审不一致')
+        meta, body = copywrite.parse_front((root / current['draft']).read_text(encoding='utf-8-sig'))
+        expected = _article_projection(copywrite.render_article(meta, body, stories[sid])).get(sid)
+        if (expected is None or projections.get(sid) != expected or
+                actual['draft_sha256'] != current['draft_sha256'] or actual['anchor'] != current['anchor']):
+            raise ValueError(f'成报稿件 {sid} 的标题、正文、表格或出处与预审稿不一致')
+
+
 def project(root: Path, stamp: str) -> dict:
     import publish
     root = Path(root).resolve()
-    source = inputs(root, stamp)
+    source = inputs(root, stamp, include_originals=False)
     if source['pending_ids']:
         return {'ok': False, 'code': 'copy_preflight_pending', 'pending_ids': source['pending_ids'],
                 'drafts': source['drafts'], 'action': '只核对待处理稿件；正文与证据未变的预审可继续复用。'}

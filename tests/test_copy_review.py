@@ -11,6 +11,8 @@ import copy_review
 import copywrite
 import edition
 import revision
+import publish
+import source_archive
 
 STAMP = '2027-01-04'
 
@@ -81,6 +83,24 @@ class CopyPreflight(unittest.TestCase):
         with patch('publish.receipt_details', return_value=context), patch('source_archive.evidence_report', return_value={'stories': []}):
             return copy_review.project(self.root, STAMP)
 
+    def test_inputs_offer_retained_originals_without_repeated_reads(self):
+        url = self.stories['one']['sources'][0]['url']
+        body = ('测试事实甲，报道原文附带具体背景与数字。' * 20).encode('utf-8')
+        saved = source_archive.save_response(self.root, STAMP, url, body, 'text/plain; charset=utf-8', url)
+        with patch('source_archive.available_originals', wraps=source_archive.available_originals) as lookup:
+            rows = copy_review.inputs(self.root, STAMP)['drafts']
+        self.assertEqual(lookup.call_count, 1)
+        ref = rows['one']['evidence_refs'][0]
+        self.assertEqual(ref['body_path'], saved['snapshot']['body_path'])
+        self.assertEqual(ref['locator'], '第一段')
+        self.assertEqual(ref['excerpt'], '测试事实甲')
+        self.assertIn('测试事实甲', (self.root / ref['body_path']).read_text(encoding='utf-8'))
+        self.assertIsNone(rows['one']['evidence_refs'][1]['body_path'])
+        self.save_all()
+        with patch('source_archive.available_originals', side_effect=AssertionError('已审批量无需重读')):
+            self.assertTrue(all('evidence_refs' not in row for row in copy_review.inputs(self.root, STAMP)['drafts'].values()))
+        self.assertEqual(copy_review.inputs(self.root, STAMP, 'one')['drafts']['one']['evidence_refs'][0]['body_path'], ref['body_path'])
+
     def test_one_story_receipt_is_bound_to_draft_and_evidence(self):
         record = self.receipt('one')
         copy_review.save(self.root, STAMP, record)
@@ -127,6 +147,46 @@ class CopyPreflight(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '变化'):
             copy_review.save(self.root, STAMP, record)
 
+
+    def test_projected_receipt_never_rechecks_source_status(self):
+        self.save_all()
+        context = self.candidate()
+        with patch('publish.receipt_details', return_value=context), \
+             patch('source_archive.evidence_report', side_effect=AssertionError('旧来源检查不应执行')):
+            result = copy_review.project(self.root, STAMP)
+            self.assertTrue(result['ok'])
+            record = json.loads((self.root / result['path']).read_text(encoding='utf-8'))
+            publish.validate_receipt(record, STAMP, context['fingerprint'], '核稿', set(self.stories), root=self.root)
+            for field, value in [('reviewer', '冒充核稿者'), ('basis', '伪造核稿意见'),
+                                 ('preflight_evidence_digest', '伪造摘要')]:
+                forged = json.loads(json.dumps(record, ensure_ascii=False))
+                forged['items']['one'][field] = value
+                with self.assertRaisesRegex(ValueError, '预审不一致'):
+                    publish.validate_receipt(forged, STAMP, context['fingerprint'], '核稿', set(self.stories), root=self.root)
+            candidate = self.root / 'desk' / '版面' / STAMP / '候选' / 'index.html'
+            original = candidate.read_text(encoding='utf-8')
+            candidate.write_text(original.replace('标题one', '错误标题', 1), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '成报稿件'):
+                publish.validate_receipt(record, STAMP, context['fingerprint'], '核稿', set(self.stories), root=self.root)
+            candidate.write_text(original, encoding='utf-8')
+            local = self.root / 'desk' / '校对' / STAMP / '稿件预审' / 'one.json'
+            local.unlink()
+            with self.assertRaisesRegex(ValueError, '预审缺失'):
+                publish.validate_receipt(record, STAMP, context['fingerprint'], '核稿', set(self.stories), root=self.root)
+
+    def test_old_receipt_still_runs_legacy_source_check(self):
+        self.save_all()
+        context = self.candidate()
+        with patch('publish.receipt_details', return_value=context), \
+             patch('source_archive.evidence_report', return_value={'stories': []}):
+            result = copy_review.project(self.root, STAMP)
+        record = json.loads((self.root / result['path']).read_text(encoding='utf-8'))
+        for item in record['items'].values():
+            item.pop('preflight_evidence_digest')
+        with patch('publish.receipt_details', return_value=context), \
+             patch('source_archive.evidence_report', side_effect=RuntimeError('legacy-source-check')):
+            with self.assertRaisesRegex(RuntimeError, 'legacy-source-check'):
+                publish.validate_receipt(record, STAMP, context['fingerprint'], '核稿', set(self.stories), root=self.root)
 
     def test_hard_issue_returns_original_and_actual_feedback_to_same_writer(self):
         record = self.receipt('one')

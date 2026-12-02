@@ -85,14 +85,34 @@ def _check_fact_changes(old: dict, new: dict, old_report: dict, new_report: dict
     old_facts, new_facts = old["facts"], new["facts"]
     old_sources = {item["id"]: item["url"] for item in old["sources"]}
     new_sources = {item["id"]: item["url"] for item in new["sources"]}
-    def reference_keys(fact, sources):
-        return {(sources[ref["source"]], ref["locator"], ref["excerpt"]) for ref in fact["refs"]}
     old_rows = {row["number"]: row for row in old_report["facts"]}
     new_rows = {row["number"]: row for row in new_report["facts"]}
+    old_view = {item["_original_index"]: item for item in copywrite._reportable_evidence(old)[0]["facts"]}
+    new_view = {item["_original_index"]: item for item in copywrite._reportable_evidence(new)[0]["facts"]}
+    def reported_refs(number, view, rows, sources):
+        fact, row = view.get(number), rows.get(number)
+        if not fact or not row:
+            return {}
+        refs, reported = fact["refs"], row.get("sources") or []
+        if len(refs) != len(reported):
+            raise ValueError(f"事实 {number} 的引用报告与可报道视图不一致")
+        result = {}
+        for ref, report_ref in zip(refs, reported):
+            key = (sources[ref["source"]], ref["locator"], ref["excerpt"])
+            if report_ref.get("url") != key[0] or (key in result and result[key] != report_ref.get("status")):
+                raise ValueError(f"事实 {number} 的引用报告无法对应原件")
+            result[key] = report_ref.get("status")
+        return result
     remaining = list(enumerate(new_facts, 1))
     preserved = 0
     for number, fact in enumerate(old_facts, 1):
         match = next(((index, item) for index, item in remaining if item["text"] == fact["text"]), None)
+        if number not in old_rows:
+            if not copywrite._internal_evidence_type(str(fact.get("text") or "")):
+                raise ValueError(f"原事实 {number} 缺少来源报告")
+            if match is not None:
+                remaining.remove(match)
+            continue
         flagged = old_rows[number]["status"] in {"missing", "needs_review"}
         if match is None:
             if not flagged:
@@ -101,21 +121,26 @@ def _check_fact_changes(old: dict, new: dict, old_report: dict, new_report: dict
         index, updated = match
         remaining.remove(match)
         preserved += 1
-        before = reference_keys(fact, old_sources)
-        after = reference_keys(updated, new_sources)
+        if index not in new_rows:
+            raise ValueError(f"原事实 {number} 的修订缺少来源报告")
+        before = set(reported_refs(number, old_view, old_rows, old_sources))
+        after_report = reported_refs(index, new_view, new_rows, new_sources)
+        after = set(after_report)
+        if not after:
+            raise ValueError(f"原事实 {number} 没有可报道引用，须补证")
         if not before <= after:
             if not flagged:
                 raise ValueError(f"原事实 {number} 未被来源报告退回，不得删除原引用")
             if new_rows[index]["status"] != "ready":
                 raise ValueError(f"原事实 {number} 的替代引用须匹配已归档原件")
-        for ref, report_ref in zip(updated["refs"], new_rows[index]["sources"]):
-            key = (new_sources[ref["source"]], ref["locator"], ref["excerpt"])
-            if key not in before and report_ref["status"] != "available":
+        for key, status in after_report.items():
+            if key not in before and status != "available":
                 raise ValueError(f"原事实 {number} 的新增引用须匹配已归档原件")
-    if preserved < min(2, len(old_facts)):
+    if preserved < min(2, len(old_rows)):
         raise ValueError("修订须保留足够的原事实，不得借原 ID 换题")
     for index, _ in remaining:
-        if any(ref["status"] != "available" for ref in new_rows[index]["sources"]):
+        refs = reported_refs(index, new_view, new_rows, new_sources)
+        if not refs or any(status != "available" for status in refs.values()):
             raise ValueError(f"新增事实 {index} 的引用须匹配已归档原件")
 
 

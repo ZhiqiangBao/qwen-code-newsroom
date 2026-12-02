@@ -1481,15 +1481,17 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
     fit_layout_attempts: dict[str, int] = {}
     fit_layout_stalled = _fit_layout_stalls(stamp)
     turn = 0
+    withdraw_step = 0
     while deadline - time.monotonic() >= 210:
         progress_before = editorial_progress(stamp)
         if stage == "copy_withdraw":
+            withdraw_step += 1
             try:
                 detail = json.loads(reason)
                 request = {"operation": "withdraw", "cause": "copy_preflight", **detail}
                 _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "select", "--date", stamp,
                                      "--body", json.dumps(request, ensure_ascii=False)], journal,
-                                    f"preflight-withdraw-{attempt}-{turn + 1}", max(1, deadline - time.monotonic()))
+                                    f"preflight-withdraw-{attempt}-{withdraw_step}", max(1, deadline - time.monotonic()))
                 withdrawn = last_record(out)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 raise FailedRun("逐稿撤换请求无法核验：" + str(exc)) from exc

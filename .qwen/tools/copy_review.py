@@ -1,0 +1,185 @@
+"""Per-story copy review, reusable only for unchanged evidence and draft."""
+from __future__ import annotations
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import copywrite
+import edition
+
+
+def _record_path(root: Path, stamp: str, sid: str) -> Path:
+    if not isinstance(sid, str) or not edition.ID.fullmatch(sid):
+        raise ValueError('稿件 ID 无效')
+    folder = (root / 'desk' / '校对' / stamp / '稿件预审').resolve()
+    if not folder.is_relative_to(root.resolve()):
+        raise ValueError('预审目录超出项目')
+    return folder / (sid + '.json')
+
+
+def _detail(root: Path, stamp: str, sid: str, stories: dict, packed: dict) -> dict:
+    if sid not in stories:
+        raise ValueError('该稿不在当前入选阵容')
+    story = stories[sid]
+    entry = packed.get(sid)
+    if not entry:
+        return {'id': sid, 'status': 'pending', 'reason': '缺少与当前证据匹配的成稿'}
+    path = root / entry['path']
+    data = path.read_bytes()
+    meta, body = copywrite.parse_front(data.decode('utf-8-sig'))
+    anchor = re.sub(r'\s+', ' ', body).strip()[:12]
+    if len(anchor) < 6:
+        return {'id': sid, 'status': 'pending', 'reason': '正文缺少可核对的片段'}
+    sources = {source['id']: source for source in story['sources']}
+    refs = [{'url': sources[ref['source']]['url'], 'locator': ref['locator']}
+            for fact in story['facts'] for ref in fact['refs']]
+    current = {'id': sid, 'draft': entry['path'], 'draft_sha256': hashlib.sha256(data).hexdigest(),
+               'evidence_digest': edition.story_digest(story), 'anchor': anchor, 'sources': refs}
+    path = _record_path(root, stamp, sid)
+    try:
+        record = json.loads(path.read_text(encoding='utf-8-sig'))
+        validate(record, stamp, current)
+        current['status'] = 'ready' if record['status'] == '通过' else 'pending'
+        current['review_status'] = record['status']
+        current['receipt'] = path.relative_to(root).as_posix()
+        if record['status'] != '通过':
+            current['reason'] = record['basis']
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        current.update(status='pending', reason='缺少当前稿件与证据版本的有效预审回执')
+    return current
+
+
+def inputs(root: Path, stamp: str, sid: str = '') -> dict:
+    root = Path(root).resolve()
+    stories = edition.load_evidence(root, stamp)
+    items = {item['id']: item for item in copywrite._packed_items(root, stamp, stories)}
+    if sid and sid not in stories:
+        raise ValueError('该稿不在当前入选阵容')
+    ids = [sid] if sid else list(stories)
+    rows = {key: _detail(root, stamp, key, stories, items) for key in ids}
+    return {'ok': True, 'date': stamp, 'drafts': rows,
+            'pending_ids': [key for key, row in rows.items() if row['status'] != 'ready']}
+
+
+def validate(record: dict, stamp: str, current: dict) -> None:
+    import publish
+    if not isinstance(record, dict) or record.get('date') != stamp or record.get('id') != current['id']:
+        raise ValueError('预审稿号或日期不符')
+    if any(record.get(k) != current.get(k) for k in ('draft_sha256', 'evidence_digest')):
+        raise ValueError('稿件或证据已变化，请重新核稿')
+    if not str(record.get('reviewer') or '').strip():
+        raise ValueError('预审缺少实际核稿工位')
+    if record.get('status') not in {'通过', '待核', '硬伤'}:
+        raise ValueError('预审状态无效')
+    if record['status'] != '通过':
+        if not isinstance(record.get('basis'), str) or len(record['basis'].strip()) < 12:
+            raise ValueError('待核或硬伤须说明具体问题和下一步')
+        return
+    basis = publish._detail(record.get('basis'), '预审依据')
+    if current['anchor'] not in basis:
+        raise ValueError('预审依据须引用该稿正文锚点')
+    publish._distinct([(current['id'], basis)], {current['id'], current['anchor']}, '稿件预审')
+    if {'url': record.get('source_url'), 'locator': record.get('source_locator')} not in current['sources']:
+        raise ValueError('预审来源和定位不属于该稿证据')
+
+
+def save(root: Path, stamp: str, record: dict) -> dict:
+    import publish
+    root = Path(root).resolve()
+    sid = record.get('id') if isinstance(record, dict) else ''
+    _record_path(root, stamp, sid)
+    with edition.assignment_lock(root, stamp):
+        current = inputs(root, stamp, sid)['drafts'][sid]
+        if 'draft_sha256' not in current:
+            raise ValueError(current.get('reason') or '稿件不可预审')
+        validate(record, stamp, current)
+        target = _record_path(root, stamp, sid)
+        publish._atomic_write(target, (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    return {'ok': True, 'date': stamp, 'id': sid, 'status': record['status'], 'path': target.relative_to(root).as_posix()}
+
+
+class _ArticleProjection(__import__('html.parser', fromlist=['HTMLParser']).HTMLParser):
+    """Capture visible article content and links, excluding separately reviewed figures."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.articles = {}
+        self.sid = None
+        self.hidden = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'article':
+            self.sid = attrs.get('data-story-id')
+            if not self.sid or self.sid in self.articles:
+                raise ValueError('成报稿件 ID 缺失或重复')
+            self.articles[self.sid] = {'text': [], 'links': []}
+        if self.sid and tag == 'figure':
+            self.hidden += 1
+        if self.sid and not self.hidden and tag == 'a':
+            self.articles[self.sid]['links'].append(attrs.get('href') or '')
+
+    def handle_endtag(self, tag):
+        if tag == 'figure' and self.hidden:
+            self.hidden -= 1
+        if tag == 'article':
+            self.sid = None
+
+    def handle_data(self, data):
+        if self.sid and not self.hidden:
+            self.articles[self.sid]['text'].append(data)
+
+    def result(self):
+        return {sid: {'text': re.sub(r'\s+', ' ', ''.join(row['text'])).strip(), 'links': row['links']}
+                for sid, row in self.articles.items()}
+
+
+def _article_projection(document: str) -> dict:
+    parser = _ArticleProjection()
+    parser.feed(document)
+    parser.close()
+    return parser.result()
+
+
+def project(root: Path, stamp: str) -> dict:
+    import publish
+    root = Path(root).resolve()
+    source = inputs(root, stamp)
+    if source['pending_ids']:
+        return {'ok': False, 'code': 'copy_preflight_pending', 'pending_ids': source['pending_ids'],
+                'drafts': source['drafts'], 'action': '只核对待处理稿件；正文与证据未变的预审可继续复用。'}
+    context = publish.receipt_details(root, stamp)
+    if set(source['drafts']) != set(context['stories']):
+        raise ValueError('成报与当前预审稿件不一致')
+    items = {}
+    candidate = (root / 'desk' / '版面' / stamp / '候选' / 'index.html').read_text(encoding='utf-8')
+    projections = _article_projection(candidate)
+    stories = edition.load_evidence(root, stamp)
+    for sid, current in source['drafts'].items():
+        actual = context['stories'][sid]
+        meta, body = copywrite.parse_front((root / current['draft']).read_text(encoding='utf-8-sig'))
+        expected = _article_projection(copywrite.render_article(meta, body, stories[sid])).get(sid)
+        if expected is None or projections.get(sid) != expected:
+            raise ValueError(f'成报稿件 {sid} 的标题、正文、表格或出处与预审稿不一致')
+        if actual['draft_sha256'] != current['draft_sha256'] or actual['anchor'] != current['anchor']:
+            raise ValueError(f'成报稿件 {sid} 与预审正文不一致')
+        record = json.loads(_record_path(root, stamp, sid).read_text(encoding='utf-8-sig'))
+        validate(record, stamp, current)
+        items[sid] = {'status': '通过', 'page': actual['page'], 'draft_sha256': current['draft_sha256'],
+                      'source_url': record['source_url'], 'source_locator': record['source_locator'],
+                      'basis': record['basis'], 'reviewer': record['reviewer'],
+                      'preflight_evidence_digest': record['evidence_digest']}
+    projected = {'date': stamp, 'fingerprint': context['fingerprint'], 'items': items}
+    publish.validate_receipt(projected, stamp, context['fingerprint'], '核稿', set(items), root=root)
+    # A fresh context check closes the window before writing; later final checks
+    # independently verify the fingerprint and source files again.
+    if publish.receipt_details(root, stamp)['fingerprint'] != context['fingerprint']:
+        raise ValueError('候选已变化，请重新核对')
+    target = root / 'desk' / '版面' / stamp / '核稿.json'
+    if target.is_file():
+        previous = json.loads(target.read_text(encoding='utf-8-sig'))
+        if previous.get('fingerprint') == context['fingerprint'] and any(row.get('status') != '通过' for row in (previous.get('items') or {}).values()):
+            raise ValueError('现有核稿回执含待核或硬伤，须处理后由工位重验，不能被预审覆盖')
+    publish._atomic_write(target, (json.dumps(projected, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    return {'ok': True, 'date': stamp, 'fingerprint': context['fingerprint'], 'n': len(items),
+            'path': target.relative_to(root).as_posix()}

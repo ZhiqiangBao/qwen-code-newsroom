@@ -231,50 +231,37 @@ def _reserve_leads(root: Path, stamp: str, line: str, archive: list, clue: dict)
 
 
 def cmd_feed(args) -> dict:
+    """Expose only daily-collected originals; do not refetch at selection time."""
     import source_archive
-
     root = Path(args.root)
     stamp = _stamp(args.date)
     line = args.line
     if line not in catalog.LINES:
         return {"ok": False, "error": f"unknown line {line}"}
     dest = _dest(root, stamp)
-    cfg = _cfg(root)
     start, end = catalog.window(stamp)
-    _, feeds, statuses = catalog.collect_sources(cfg, dest / ".source-cache", start, end, (line,), False,
-                                                 prefer_cache=True, historical=date.today().isoformat() >= end)
-    rows = feeds[line] or _legacy_feeds(dest, start, end).get(line, [])
-    if rows and not feeds[line]:
-        statuses.append({"id": "legacy:clue", "status": "cached", "n": len(rows)})
-    clue = {}
-    try:
-        clue = json.loads((dest / "线索.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        pass
-    if not isinstance(clue, dict):
-        clue = {}
-    start_day, end_day = catalog.window(stamp)
-    hot = _hot_for_line(dest, clue, line, start_day, end_day)
-    urls = catalog.fetch_urls({line: rows}, limit_each=12)
-    for row in urls:
-        row.pop("line", None)
-    labs = catalog.lab_status(rows, cfg, start, end)
-    archived = [row for row in _read_archive(dest, stamp) if row.get("line") == line and row.get("url") and row.get("excerpt")]
-    excerpts = [{**{k: row.get(k) for k in ("title", "source", "url", "published_date", "fetched_date", "excerpt_origin")},
-                 "excerpt": str(row["excerpt"])[:600], "snapshot": row.get("snapshot")} for row in archived[:6]]
-    out = {"ok": bool(archived) or any(x["status"] in {"ok", "cached", "degraded"} for x in statuses), "cmd": "feed",
-           "via": "sources", "date": stamp, "line": line,
+    archived = []
+    for row in _read_archive(dest, stamp):
+        if (row.get("line") != line or not row.get("url")
+                or not catalog.in_window(str(row.get("published_date") or ""), start, end)):
+            continue
+        try:
+            if source_archive._valid_snapshot(root, row):
+                archived.append(row)
+        except (OSError, ValueError):
+            continue
+    materials = [{**{key: row.get(key) for key in ("title", "source", "url", "published_date", "fetched_date", "excerpt_origin")},
+                  "excerpt": str(row.get("excerpt") or "")[:600], "snapshot": row.get("snapshot"),
+                  "materials_path": f"desk/素材/{stamp}/资料.json"} for row in archived]
+    out = {"ok": bool(materials), "cmd": "feed", "via": "daily_originals", "date": stamp, "line": line,
            "window": {"start": start, "end": end, "end_exclusive": True},
-           "n": len(rows), "fetch_urls": urls, "labs": labs, "labs_missing": labs["missing"],
-           "hot": hot, "hot_n": len(hot), "sources": statuses,
-           "clues": [{"title": row.get("title"), "source": row.get("source"), "url": row.get("url"),
-                      "date_status": row.get("date_status")} for row in rows if row.get("role") == "clue"][:20],
+           "n": len(materials), "materials_total": len(materials), "originals_total": len(materials),
            "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
-           "materials_total": len(archived), "materials": excerpts,
-           "originals_total": sum(1 for row in archived if source_archive._valid_snapshot(root, row)),
-           "reserve_candidates": _reserve_leads(root, stamp, line, _read_archive(dest, stamp), clue),
+           "materials": materials, "fetch_urls": [], "hot": [], "hot_n": 0, "clues": [], "sources": [],
+           "labs": {}, "labs_missing": [],
+           "reserve_candidates": _reserve_leads(root, stamp, line, archived, {}),
            "catalog": f"desk/素材/{stamp}/目录-{line}.json"}
-    _write(dest / f"目录-{line}.json", {**out, "items": rows[:40]})
+    _write(dest / f"目录-{line}.json", {**out, "items": materials})
     return out
 
 
@@ -454,6 +441,7 @@ def cmd_collect(args) -> dict:
                                                  start, end, include_hot=True,
                                                  historical=date.today().isoformat() >= end)
     captures, problems = [], []
+    available_before = source_archive.available_originals(root, stamp)
     def retain(line, row, url, raw, ctype, final_url):
         try:
             captured = source_archive.save_response(root, stamp, url, raw, ctype, final_url,
@@ -462,17 +450,19 @@ def cmd_collect(args) -> dict:
             captures.append(captured)
             return captured
         except (OSError, ValueError) as exc:
-            problems.append({"url": url, "error": str(exc)})
-            return None
+            return {"ok": False, "error": str(exc)}
+    def failed(url, reason):
+        problems.append({"url": url, "error": reason})
     materials = catalog.collect_materials(feeds, prior, date.today().isoformat(),
                                           allow_fetch=date.today().isoformat() < end, on_page=retain,
-                                          snapshot_valid=lambda row: source_archive._valid_snapshot(root, row))
+                                          snapshot_valid=lambda row: source_archive._valid_snapshot(root, row),
+                                          on_failure=failed)
     materials = source_archive.merge(root, stamp, materials)
     quotes = cmd_quotes(args, refresh=True)
     return {"materials_path": f"desk/素材/{stamp}/资料.json", "materials_total": len(materials),
             "materials_added": sum(1 for row in materials if catalog.canonical_url(row.get("url") or "") not in prior_urls),
             "originals_saved": sum(1 for row in captures if not row.get("cached")),
-            "originals_reused": sum(1 for row in captures if row.get("cached")),
+            "originals_reused": sum(1 for key in prior_urls if key in available_before),
             "original_errors": problems[:20],
             "ok": any(feeds.values()) or any(item["status"] in {"ok", "cached", "degraded"} for item in statuses),
             "date": stamp, "counts": {line: len(rows) for line, rows in feeds.items()}, "sources": statuses,
@@ -701,6 +691,8 @@ def _save_layout(root: Path, stamp: str, raw: str) -> dict:
         if page.get("flow", "n2") not in {"n1", "n2", "n3"}:
             raise ValueError(f"{pid} 栏数只支持 n1、n2、n3")
         page.setdefault("flow", "n2")
+        if page.get("spacing", "normal") not in {"normal", "compact"}:
+            raise ValueError(f"{pid} 的 spacing 只接受 normal 和 compact")
         for key in ("articles", "shorts"):
             ids = page.setdefault(key, [])
             if not isinstance(ids, list) or any(not isinstance(sid, str) for sid in ids):
@@ -773,6 +765,14 @@ def cmd_put(args) -> dict:
         return {"ok": False, "error": "need body"}
     if kind == "版式":
         return _save_layout(root, stamp, raw)
+    if kind == "稿件预审":
+        import copy_review
+        return copy_review.save(root, stamp, json.loads(raw))
+    if kind == "核稿":
+        request = json.loads(raw)
+        if isinstance(request, dict) and request.get("operation") == "project_preflight":
+            import copy_review
+            return copy_review.project(root, stamp)
     if kind == "终审":
         import publish
         try:
@@ -816,7 +816,7 @@ def cmd_put(args) -> dict:
         dest.write_text(text.rstrip() + "\n", encoding="utf-8")
         rel = str(dest.relative_to(root)).replace("\\", "/")
         return {"ok": True, "cmd": "put", "kind": "版面", "path": rel}
-    return {"ok": False, "error": "kind 必须是 版式／校对／版面／核稿／核图／终审"}
+    return {"ok": False, "error": "kind 必须是 版式／校对／版面／稿件预审／核稿／核图／终审"}
 
 
 def cmd_copy(args) -> dict:
@@ -950,6 +950,11 @@ def cmd_select(args) -> dict:
                 or not isinstance(alternatives, str) or len(alternatives.strip()) < 12):
             raise ValueError("撤稿须提供当前 ID、证据摘要、原因及已尝试的原件或替代核实过程")
         def check(document, story):
+            import revision
+            failure = revision.failed_revision(root, stamp, sid, digest, cause=cause,
+                                               receipt_sha256=request.get("receipt_sha256", ""))
+            if not failure:
+                raise ValueError("须先修回本稿并取得同一证据与原稿版本的实际质量失败反馈")
             if cause == "missing_source":
                 import source_archive
                 report = source_archive.evidence_report(root, stamp, document=document)
@@ -1015,8 +1020,11 @@ def cmd_prepare(args) -> dict:
 def cmd_review_inputs(args) -> dict:
     import publish
     stamp = _stamp(args.date)
-    context = publish.receipt_details(Path(args.root), stamp)
     group = args.group
+    if group == "drafts":
+        import copy_review
+        return copy_review.inputs(Path(args.root), stamp, args.id or "")
+    context = publish.receipt_details(Path(args.root), stamp)
     objects = context[group]
     if args.id:
         if args.id not in objects:
@@ -1675,7 +1683,7 @@ def main() -> None:
 
     refs = sub.add_parser("review-inputs", help="读取已过整期量尺的核验对象，无须重复出图")
     refs.add_argument("--date", required=True)
-    refs.add_argument("--group", required=True, choices=("stories", "figures", "pages"))
+    refs.add_argument("--group", required=True, choices=("stories", "figures", "pages", "drafts"))
     refs.add_argument("--id", default="")
     refs.set_defaults(func=cmd_review_inputs)
 

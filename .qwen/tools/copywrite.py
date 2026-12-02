@@ -303,27 +303,18 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
             prior_volume = read(failure_dir / f"{slug}.volume.json")
             if prior_volume.get("result") == "needs_evidence":
                 legacy = {**prior_volume, "error": "先前扩稿未达到约稿"}
-        if state.get("status") == "in_flight" and not state.get("route_key"):
-            return {"ok": False, "id": slug, "code": "replace_story", "error": "上一写稿进程中断且写手不可确认，须撤稿或换题"}
+        return_path = failure_dir / f"{slug}.return.json"
+        if state.get("status") == "in_flight" and return_path.is_file():
+            state = {}
+        elif state.get("status") == "in_flight":
+            return {"ok": False, "id": slug, "code": "assignment_unverified", "error": "上一写稿进程中断，请核查稿件和写手状态"}
         if legacy.get("error") and legacy.get("code") != "completion_truncated":
-            try:
-                draft = root / "desk" / "稿件" / stamp / f"{slug}.md"
-                meta, _ = parse_front(draft.read_text(encoding="utf-8")) if draft.is_file() else ({}, "")
-                role = "analysis" if story["kind"] == "分析" else "ordinary"
-                prior = api.route_for_tag(role, meta.get("via") or "")
-                alternatives = [key for key in api.eligible_routes(role) if key != prior]
-            except (OSError, ValueError, TypeError):
-                prior, alternatives = "", []
-            if not prior or not alternatives:
-                return {"ok": False, "id": slug, "code": "replace_story", "error": "旧稿写手或另一端点不可确认，须撤稿或换题"}
-            state = {"attempts": 1, "route_key": prior, "migrated": True}
-            _atomic_text(state_path, json.dumps(state, ensure_ascii=False))
+            return {"ok": False, "id": slug, "code": "assignment_unverified", "error": "旧稿退修记录不完整，请先核查"}
         attempts = state.get("attempts", 0)
-        if not isinstance(attempts, int) or attempts < 0:
-            attempts = 0
-        if attempts >= 2:
-            return {"ok": False, "id": slug, "code": "replace_story", "cause": state.get("last_code") or "",
-                    "error": "写手与改派均未达标，须撤稿或换题"}
+        if attempts:
+            code = "replace_story" if state.get("revision_failed") else "assignment_unverified"
+            return {"ok": False, "id": slug, "code": code, "cause": state.get("last_code") or "",
+                    "error": "修回稿仍未达标，请换稿" if code == "replace_story" else "旧稿退修记录不完整，请先核查"}
         service = read(service_path)
         if service.get("code") == "completion_truncated":
             original = _service_story(root, stamp, service.get("id"))
@@ -352,11 +343,13 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
                 _atomic_text(service_path, json.dumps({"code": "completion_truncated", "id": slug,
                              "writer_signature": signature}, ensure_ascii=False))
             elif result.get("code") != "obsolete" and not _service_failure(result):
-                _atomic_text(state_path, json.dumps({"attempts": attempts + 1,
+                _atomic_text(state_path, json.dumps({"attempts": 2 if result.get("revision_failed") else 1,
+                             "revision_failed": bool(result.get("revision_failed")),
                              "route_key": result.get("route_key") or previous_route,
                              "last_error": result.get("error") or "copy failed", "last_code": result.get("code") or ""}, ensure_ascii=False))
-                if attempts + 1 >= 2:
-                    result.update(cause=result.get("code") or "", code="replace_story", action="写手与改派均未达标，请撤稿或换题。")
+                if result.get("revision_failed"):
+                    return_path.unlink(missing_ok=True)
+                    result.update(cause=result.get("code") or "", code="replace_story", action="修回稿仍未达标，请撤稿或换题。")
         return result
 
 def _internal_evidence_type(text: str) -> str:
@@ -549,7 +542,8 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
 def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_chars: int = 0,
                  recovery: bool = False, exclude_routes: set[str] | None = None,
                  *, allow_short_analysis: bool = False, maximum_chars: int | None = None,
-                 prior_body: str | None = None) -> dict:
+                 prior_body: str | None = None, return_path: Path | None = None,
+                 editorial_feedback: str = "", preferred_route: str = "") -> dict:
     """Generate from a validated single evidence record without writing a file."""
     slug = story["id"]
     kind = story["kind"]
@@ -601,44 +595,48 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             user += (f"\n原正文 {count_chars(prior_body)} 字。以下旧正文仅作结构与篇幅参照，"
                      "只能保留现有证据表中可核的事实；证据不支持的内容删除，不把旧稿当新增来源。"
                      "按实际范围缩写或扩写，不重复、不编造、不凑字。\n旧正文：\n" + prior_body)
+    if editorial_feedback:
+        user += "\n编辑退修意见（逐项处理，保留有证据支持的原稿内容）：\n" + editorial_feedback
     messages = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
     role = "analysis" if kind == "分析" else "ordinary"
     def complete(msgs):
         return (api.complete(msgs, role=role, exclude_routes=exclude_routes) if exclude_routes
                 else api.complete(msgs, role=role))
-    result = complete(messages)
-    receipt = {"method": "evidence_view", "excluded_evidence": excluded} if excluded else None
-    if recovery and result.get("code") == "reassignment_denied" and len(exclude_routes or ()) == 1:
-        primary = next(iter(exclude_routes))
+    def return_to_writer(text, issues, primary):
         try:
             routes = set(api.eligible_routes(role))
         except (OSError, ValueError, TypeError):
             routes = set()
-        if primary in routes:
-            # Second editorial round: the denied backup did not produce text.
-            # Confine the single replacement request to the previously working route.
-            if kind in {"分析", "深挖"} and target >= 2500:
-                result, receipt = _segmented_revision(story, sys, role, primary, routes, target,
-                                                      allow_short_analysis=allow_short_analysis)
-            else:
-                rewrite = messages + [{"role": "user", "content": (
-                    "改用证据组织式独立修订：逐项梳理已核事实之间的时间顺序、对照关系和具名出处，"
-                    "围绕读者问题重新组织报道；只写可由已给事实支撑的内容，不能编造或凑字。") }]
-                result = api.complete(rewrite, role=role, exclude_routes=routes - {primary})
-                receipt = {"method": "evidence_organized_revision", "route_key": primary,
-                           "fallback_cause": "reassignment_denied"}
-            if receipt is not None and excluded:
-                receipt["excluded_evidence"] = excluded
-            if result.get("ok") and result.get("route_key") != primary:
-                result = {"ok": False, "code": "writer_service_failure", "error": "无法确认回退写手线路"}
-            elif not result.get("ok") and result.get("code") == "reassignment_denied":
-                result = {**result, "code": "writer_service_failure"}
-        else:
-            result = {"ok": False, "code": "writer_service_failure",
-                      "error": "改派端点无权访问，原写手线路无法确认；暂停写稿并检查配置"}
+        if not primary or primary not in routes:
+            return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "无法确认原写手线路，退修暂停"}
+        returned = messages + [{"role": "assistant", "content": text},
+                    {"role": "user", "content": "请按以下具体意见修订上面的原稿：" + "；".join(issues)
+                     + "。保留原稿中有上列证据支持的内容，删除无证据内容；不得编造或凑字。"}]
+        response = api.complete(returned, role=role, exclude_routes=routes - {primary})
+        if response.get("ok") and response.get("route_key") != primary:
+            return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "无法确认修回稿来自原写手"}
+        return response
+
+    pending = {}
+    if return_path and return_path.is_file():
+        try:
+            pending = json.loads(return_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pending = {}
+        if (not isinstance(pending, dict) or pending.get("evidence_digest") != edition.story_digest(original_story)
+                or not isinstance(pending.get("text"), str) or not isinstance(pending.get("issues"), list)
+                or not pending.get("route_key")):
+            return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "退修记录不完整或证据已变化，请先核查"}
+    result = (return_to_writer(pending["text"], pending["issues"], pending["route_key"])
+              if pending else complete(messages))
+    receipt = {"method": "evidence_view", "excluded_evidence": excluded} if excluded else None
+    if result.get("code") == "reassignment_denied":
+        result = {**result, "code": "writer_service_failure", "error": "原写手线路不可用，退修暂停"}
+    if preferred_route and result.get("ok") and result.get("route_key") != preferred_route:
+        result = {"ok": False, "code": "writer_service_failure", "error": "无法确认修稿来自原写手"}
     def finish(value):
         return {**value, "writer_receipt": receipt} if receipt else value
-    for attempt in range(2):
+    for attempt in range(1 if pending else 0, 2):
         if not result.get("ok"):
             if result.get("code") == "reassignment_denied":
                 return finish({**result, "id": slug, "error": "改派端点无权访问，其他写稿线路仍可使用",
@@ -668,8 +666,10 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                                                         "after": _output_markers(body), "edits": local_edits})
         issues = []
         malformed = (text.startswith("---") and not meta) or text.startswith("```")
-        if not body or malformed:
-            issues.append("缺少正文或格式不完整")
+        if not body:
+            return finish({"ok": False, "id": slug, "code": "writer_service_failure", "error": "写手未返回正文"})
+        if malformed:
+            issues.append("格式不完整")
         public = " ".join([body, *(meta.get(key, "") for key in ("kicker", "hed", "deck", "by")),
                            title if not meta.get("hed") else ""])
         if edition.INTERNAL.search(public) or COT_RE.search(public):
@@ -705,11 +705,16 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                 meta["hed"] = title
         if not issues:
             break
-        if attempt or (receipt and receipt.get("method") != "evidence_view"):
-            return finish({"ok": False, "id": slug, "error": "；".join(issues),
+        if attempt:
+            return finish({"ok": False, "id": slug, "error": "；".join(issues), "revision_failed": True,
                     "quality": quality, "route_key": result.get("route_key") or "", "evidence": _evidence_status(story), "action": _advice(story)})
-        # Keep the original evidence and editorial instructions in the retry.
-        result = complete(messages + [{"role": "user", "content": "请重新组织事实，用可核对的时间线、比较和证据边界补足问题：" + "；".join(issues) + "。只能使用上面的事实与来源；材料不足时不要凑字数或编造。"}])
+        # Persist one return package before contacting the writer, so an interrupted
+        # request can be resumed without generating another first draft.
+        primary = result.get("route_key") or ""
+        if return_path:
+            _atomic_text(return_path, json.dumps({"evidence_digest": edition.story_digest(original_story),
+                         "text": text, "issues": issues, "route_key": primary}, ensure_ascii=False))
+        result = return_to_writer(text, issues, primary)
     def field(value: str) -> str:
         return re.sub(r"[\r\n]+", " ", str(value or "")).strip()
     hed = field(meta.get("hed") or title)
@@ -808,9 +813,13 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
         attempts = state.get("attempts", 0)
         if not isinstance(attempts, int) or attempts < 0:
             attempts = 0
-        if attempts >= 2 or (state.get("status") == "in_flight" and not state.get("route_key")):
-            return {"ok": False, "id": slug, "code": "replace_story", "cause": state.get("last_code") or "",
-                    "error": "备选写手与改派已用尽，请换其他备选"}
+        return_path = failure_dir / f"{slug}.return.json"
+        if state.get("status") == "in_flight" and return_path.is_file():
+            state, attempts = {}, 0
+        if attempts or state.get("status") == "in_flight":
+            code = "replace_story" if state.get("revision_failed") and state.get("status") != "in_flight" else "assignment_unverified"
+            return {"ok": False, "id": slug, "code": code, "cause": state.get("last_code") or "",
+                    "error": "修回备稿仍未达标，请换其他备选" if code == "replace_story" else "备稿退修记录不完整，请先核查"}
         service = read(service_path)
         if service.get("code") == "completion_truncated":
             try:
@@ -834,7 +843,7 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
         _atomic_text(state_path, json.dumps({"attempts": attempts + 1, "route_key": previous_route,
                      "status": "in_flight"}, ensure_ascii=False))
         result = _draft_story(root, story, chars=target, recovery=bool(attempts), exclude_routes=exclude,
-                              allow_short_analysis=allow_short_analysis)
+                              allow_short_analysis=allow_short_analysis, return_path=return_path)
         receipt = result.get("writer_receipt")
         if result.get("ok"):
             try:
@@ -869,11 +878,13 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
                 _atomic_text(service_path, json.dumps({"code": "completion_truncated", "id": slug,
                              "writer_signature": signature}, ensure_ascii=False))
             elif result.get("code") != "obsolete" and not _service_failure(result):
-                _atomic_text(state_path, json.dumps({"attempts": attempts + 1,
+                _atomic_text(state_path, json.dumps({"attempts": 2 if result.get("revision_failed") else 1,
+                             "revision_failed": bool(result.get("revision_failed")),
                              "route_key": result.get("route_key") or previous_route,
                              "last_error": result.get("error") or "copy failed", "last_code": result.get("code") or ""}, ensure_ascii=False))
-                if attempts + 1 >= 2:
-                    result.update(cause=result.get("code") or "", code="replace_story", action="备选写手与改派均未达标，请换其他备选。")
+                if result.get("revision_failed"):
+                    return_path.unlink(missing_ok=True)
+                    result.update(cause=result.get("code") or "", code="replace_story", action="修回备稿仍未达标，请换其他备选。")
         _save_writer_receipt(root, stamp, slug, result)
         return result
 
@@ -891,7 +902,8 @@ def _write_copy(
     if not story:
         return {"ok": False, "error": "稿件不在已选证据中", "id": slug}
     result = _draft_story(root, story, chars=chars, minimum_chars=minimum_chars,
-                          recovery=recovery, exclude_routes=exclude_routes)
+                          recovery=recovery, exclude_routes=exclude_routes,
+                          return_path=root / "desk" / "稿件" / stamp / ".copy-failures" / f"{slug}.return.json")
     if not result.get("ok"):
         _save_writer_receipt(root, stamp, slug, result)
         return result
@@ -907,6 +919,7 @@ def _write_copy(
             _save_writer_receipt(root, stamp, slug, failed)
             return failed
         _atomic_text(path, result.pop("draft"))
+        (root / "desk" / "稿件" / stamp / ".copy-failures" / f"{slug}.return.json").unlink(missing_ok=True)
     _save_writer_receipt(root, stamp, slug, result)
     result["path"] = str(path.relative_to(root)).replace("\\", "/")
     return result
@@ -1106,8 +1119,8 @@ def _writer_signature(story: dict) -> str:
 
 def _service_failure(result: dict) -> bool:
     if result.get("code") == "reassignment_denied":
-        return False
-    if result.get("code") == "writer_service_failure":
+        return True
+    if result.get("code") in {"writer_service_failure", "source_needed"}:
         return True
     # An endpoint that produced an empty or malformed completion is a per-story
     # failure; connection, authentication, HTTP and configuration failures stop
@@ -1184,38 +1197,27 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                 attempts = 1
             if force or not row["ok"]:
                 assigned = assignment(sid)
+                if assigned.get("status") == "in_flight" and (failure_dir / f"{sid}.return.json").is_file():
+                    assigned = {}
                 rounds = assigned.get("attempts", 0)
                 if not isinstance(rounds, int) or rounds < 0:
                     rounds = 0
-                # Old content failures count even if only the evidence digest changed.
                 legacy = read_record(failure_dir / f"{sid}.json") if not assigned else {}
                 if not assigned and not legacy.get("error"):
                     prior_volume = read_record(failure_dir / f"{sid}.volume.json")
                     if prior_volume.get("result") == "needs_evidence":
                         legacy = {**prior_volume, "error": "先前扩稿未达到约稿"}
-                migration_blocked = bool(assigned.get("status") == "in_flight" and not assigned.get("route_key"))
-                if legacy.get("error") and legacy.get("code") != "completion_truncated":
-                    rounds = 1
-                    try:
-                        draft = folder / f"{sid}.md"
-                        meta, _ = parse_front(draft.read_text(encoding="utf-8")) if draft.is_file() else ({}, "")
-                        role = "analysis" if st["kind"] == "分析" else "ordinary"
-                        prior = api.route_for_tag(role, meta.get("via") or "")
-                        alternatives = [key for key in api.eligible_routes(role) if key != prior]
-                    except (OSError, ValueError, TypeError):
-                        prior, alternatives = "", []
-                    if prior and alternatives:
-                        assigned = {"attempts": 1, "route_key": prior, "migrated": True}
-                        _atomic_text(failure_dir / f"{sid}.assignment.json", json.dumps(assigned, ensure_ascii=False))
-                    else:
-                        migration_blocked = True
-                if rounds >= 2 or migration_blocked:
-                    deferred.append({"ok": False, "id": sid, "error": ("旧稿写手或另一端点不可确认，须撤稿或换题" if migration_blocked else
-                                     "改派端点无权访问，须撤稿或换题" if assigned.get("last_code") == "reassignment_denied" else
-                                     "写手与改派均未满足约稿，须撤稿或换题"),
+                unverified = (assigned.get("status") == "in_flight" or
+                              (bool(rounds) and not assigned.get("revision_failed")) or
+                              (legacy.get("error") and legacy.get("code") != "completion_truncated"))
+                if assigned.get("revision_failed") and assigned.get("status") != "in_flight":
+                    deferred.append({"ok": False, "id": sid, "error": "修回稿仍未满足约稿，须撤稿或换题",
                                      "code": "replace_story", "cause": assigned.get("last_code") or "", "evidence": _evidence_status(st),
-                                     "attempts": rounds, "deferred": True,
-                                     "action": "停止该稿重试，优先征用同刊已完成且符合重稿条件的稿件；没有则换题并重新预算。"})
+                                     "attempts": rounds, "deferred": True, "action": "换稿并重新预算。"})
+                elif unverified:
+                    deferred.append({"ok": False, "id": sid, "error": "旧稿或中断的退修记录不完整，请先核查",
+                                     "code": "assignment_unverified", "evidence": _evidence_status(st),
+                                     "attempts": rounds, "deferred": True, "action": "核查原稿、写手和退修状态。"})
                 else:
                     initial.append((st, "draft", row, rounds))
                 continue
@@ -1285,6 +1287,8 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
         digest = edition.story_digest(st)
         writer_signature = _writer_signature(st)
         prior_assignment = assignment(sid)
+        if prior_assignment.get("status") == "in_flight" and (failure_dir / f"{sid}.return.json").is_file():
+            prior_assignment = {}
         previous_route = prior_assignment.get("route_key") or ""
         role = "analysis" if st["kind"] == "分析" else "ordinary"
         try:
@@ -1325,13 +1329,18 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                     assignment_path.unlink(missing_ok=True)
             if not service_failed and mode == "draft":
                 _atomic_text(failure_dir / f"{sid}.assignment.json", json.dumps({
-                    "attempts": attempts + 1, "route_key": one.get("route_key") or previous_route,
+                    "attempts": 2 if one.get("revision_failed") else 1,
+                    "revision_failed": bool(one.get("revision_failed")), "route_key": one.get("route_key") or previous_route,
                     "last_error": one.get("error") or "copy failed", "last_code": one.get("code") or ""}, ensure_ascii=False))
+                if one.get("revision_failed"):
+                    (failure_dir / f"{sid}.return.json").unlink(missing_ok=True)
             if not service_failed:
                 if mode == "volume":
                     _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
                                  "result": "needs_evidence", "code": one.get("code") or "",
                                  "writer_revision": WRITER_REVISION, "writer_signature": writer_signature}, ensure_ascii=False))
+                    if one.get("revision_failed"):
+                        (failure_dir / f"{sid}.return.json").unlink(missing_ok=True)
                 else:
                     _atomic_text(failure_dir / f"{sid}.json", json.dumps({"evidence_digest": digest,
                                  "attempts": 2 if one.get("code") == "completion_truncated" else attempts + 1,
@@ -1565,6 +1574,8 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         '<link rel="preconnect" href="https://fonts.googleapis.com" />',
         '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />',
         f'<link rel="stylesheet" href="{stylesheet}" />',
+        *(['<link rel="stylesheet" href="css/page-spacing.css" />']
+          if any(p.get("spacing") == "compact" for p in pages) else []),
         "</head>",
         "<body>",
         f'<nav class="nav">\n{nav}\n</nav>',
@@ -1611,7 +1622,8 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
                 band_n = min(3, len(html_short))
                 inner.append(f'<div class="flow band n{band_n}">\n' + "\n\n".join(html_short) + "\n</div>")
         inner.append(render_foot(page, dt))
-        chunks.append(f'<section class="page" id="{page["id"]}">\n' + "\n".join(inner) + "\n</section>")
+        spacing = ' data-spacing="compact"' if page.get("spacing") == "compact" else ""
+        chunks.append(f'<section class="page" id="{page["id"]}"{spacing}>\n' + "\n".join(inner) + "\n</section>")
     chunks.append("</body></html>")
     out_html = root / f"{stamp}.html"
     out_html.write_text("\n".join(chunks) + "\n", encoding="utf-8")

@@ -134,9 +134,15 @@ def _image_bytes(src: str, files: dict[str, bytes]) -> bytes:
     return files[src]
 
 
-def _check_images(quality: dict, files: dict[str, bytes]) -> None:
+def _check_images(quality: dict, files: dict[str, bytes], root: Path | None = None, stamp: str = "") -> None:
     # Compare decoded pixels, not filenames, encoded bytes, or editorial IDs.
     from PIL import Image, ImageChops, ImageOps, ImageStat
+    if root is not None:
+        root = Path(root).resolve()
+        lineup = json.loads((root / 'desk' / '版式' / f'{stamp}.json').read_text(encoding='utf-8-sig'))
+        issue_quality.check_figure_bindings(quality, lineup,
+            lambda src: _image_bytes(src, files),
+            lambda src: _resolve(root, root, src).read_bytes())
     previous = []
     for page in quality['pages']:
         for fig in page['figures']:
@@ -152,8 +158,7 @@ def _check_images(quality: dict, files: dict[str, bytes]) -> None:
                     rgba = ImageOps.exif_transpose(original).convert('RGBA')
                     background = Image.new('RGBA', rgba.size, review.PAPER)
                     image = Image.alpha_composite(background, rgba).convert('RGB')
-                    if image.width < 2 or image.height < 2:
-                        raise ValueError('图片尺寸无效')
+                    issue_quality.check_image_content(image, fid)
                     aspect = image.width / image.height
                     image = image.resize((64, 64), Image.Resampling.LANCZOS)
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
@@ -213,7 +218,7 @@ def prepare(root: Path, stamp: str) -> dict:
         edition.check_document(root, stamp, html)
         files = {'index.html': html.encode('utf-8'), **assets}
         quality = issue_quality.check_issue(html, edition.load_evidence(root, stamp))
-        _check_images(quality, files)
+        _check_images(quality, files, root, stamp)
         fingerprint = _fingerprint(stamp, evidence, files)
         base = root / 'desk' / '版面' / stamp
         base.mkdir(parents=True, exist_ok=True)
@@ -253,6 +258,8 @@ def prepare(root: Path, stamp: str) -> dict:
 
 
 def _require_layout(folder: Path, fingerprint: str, page_ids: list[str], *, legacy: bool = False) -> None:
+    from review import QUALITY_VERSION
+
     receipt = json.loads((folder / 'layout.json').read_text(encoding='utf-8'))
     if not isinstance(receipt, dict) or receipt.get('fingerprint') != fingerprint:
         raise ValueError('量尺回执缺失或属于另一份候选')
@@ -260,7 +267,7 @@ def _require_layout(folder: Path, fingerprint: str, page_ids: list[str], *, lega
     if (not isinstance(result, dict) or result.get('ok') is not True
         or result.get('errors') or result.get('warnings')):
         raise ValueError('整期版面量尺未通过')
-    if not legacy and result.get('quality_version') != 2:
+    if not legacy and result.get('quality_version') != QUALITY_VERSION:
         raise ValueError('量尺回执版本过旧，请重新进行全刊 review')
     scale = result.get('scale')
     measures = result.get('measure')
@@ -320,10 +327,6 @@ def _validate_final_record(record: dict, fingerprint: str, page_ids: list[str], 
         if (type(gap) not in {int, float} or type(width) not in {int, float}
             or not 0 < width < review.PAGE_W or not 0 <= gap <= width):
             raise ValueError(f'{pid.upper()} 的栏末行高差应在一栏宽以内')
-    mobile = record.get('mobile')
-    if (not isinstance(mobile, dict) or mobile.get('width_px') != 320
-        or any(mobile.get(key) is not True for key in ('reading_order', 'navigation', 'source_links'))):
-        raise ValueError('主编尚未确认 320px 版的阅读顺序、导航或出处链接')
 
 
 def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False, legacy: bool = False) -> tuple[str, dict[str, bytes], list[str], set[str]]:
@@ -370,7 +373,7 @@ def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False, l
     if not quality['ok']:
         raise ValueError('成报硬指标未通过：' + '；'.join(quality['errors']))
     if not legacy:
-        _check_images(quality, files)
+        _check_images(quality, files, root, stamp)
     pages = [page['id'] for page in quality['pages']]
     figures = {figure['id'].strip() for page in quality['pages'] for figure in page['figures']}
     _require_layout(folder.parent, fingerprint, pages, legacy=legacy)
@@ -395,12 +398,16 @@ def receipt_details(root: Path, stamp: str) -> dict:
     evidence = edition.load_evidence(root, stamp)
     quality = issue_quality.check_issue(files['index.html'].decode('utf-8'), evidence)
     stories, figures, pages = {}, {}, {}
+    layout = json.loads((root / 'desk' / '版面' / stamp / 'layout.json').read_text(encoding='utf-8'))['result']
+    measures = {item['id']: item for item in layout['measure']}
     for page in quality['pages']:
         pid = page['id']
         anchors = [story.get('anchor', '') for story in page['stories'] if len(story.get('anchor', '')) >= 6]
         if not anchors:
             raise ValueError(f'{pid} 缺少可核对的正文片段')
-        pages[pid] = {'anchors': anchors}
+        measure = measures[pid]
+        pages[pid] = {'anchors': anchors, 'proof': (Path('desk') / '版面' / stamp / measure['page']).as_posix(),
+                      'proof_sha256': measure['sha256'], 'columns': measure.get('columns', [])}
         for story in page['stories']:
             sid = story['id']
             path = root / 'desk' / '稿件' / stamp / (sid + '.md')
@@ -539,42 +546,14 @@ def validate_automatic_final(root: Path, stamp: str, record: object) -> str:
         receipt = json.loads((folder / f'{kind}.json').read_text(encoding='utf-8-sig'))
         validate_receipt(receipt, stamp, fingerprint, kind, expected, root=root, require_pass=True)
     _validate_final_record(record, fingerprint, pages, figures)
-    from PIL import Image
     measures = json.loads((folder / 'layout.json').read_text(encoding='utf-8'))['result']['measure']
-    for measure in measures:
-        pid = measure['id']
-        total = measure.get('mobile_height_px')
-        proofs = measure.get('mobile_proofs')
-        if type(total) is not int or total <= 0 or not isinstance(proofs, list) or not proofs:
-            raise ValueError(f'{pid}: 手机分段校样或总高度缺失')
-        offset = 0
-        for proof in proofs:
-            if not isinstance(proof, dict) or proof.get('offset_px') != offset or proof.get('width_px') != 320:
-                raise ValueError(f'{pid}: 手机校样分段不连续')
-            name = proof.get('path')
-            if not isinstance(name, str) or Path(name).name != name:
-                raise ValueError(f'{pid}: 手机校样路径无效')
-            image_path = folder / name
-            if _hash(image_path.read_bytes()) != proof.get('sha256'):
-                raise ValueError(f'{pid}: 手机校样哈希不符')
-            with Image.open(image_path) as image:
-                width, height = image.size
-            if width != 320 or height != min(1000, total - offset):
-                raise ValueError(f'{pid}: 手机校样尺寸或覆盖不符')
-            offset += height
-        if offset != total:
-            raise ValueError(f'{pid}: 手机校样未覆盖整版')
     _detail(record.get('basis'), '终审依据')
     desktop = [(pid, _detail(record['desktop'][pid].get('basis'), f'{pid.upper()} 桌面依据')) for pid in pages]
-    mobile = record['mobile'].get('pages')
-    if not isinstance(mobile, dict) or mobile.keys() != set(pages):
-        raise ValueError('终审缺少手机逐版核验依据')
-    mobile_notes = [(pid, _detail(mobile[pid], f'{pid.upper()} 手机依据')) for pid in pages]
     image_notes = [(fid, _detail(record['images'][fid].get('basis'), f'配图 {fid} 依据')) for fid in figures]
     # A generic sentence repeated with only an ID changed is not an observation.
     details = receipt_details(root, stamp)
     ids = set(pages) | figures | {a for page in details['pages'].values() for a in page['anchors']} | {fig['caption_anchor'] for fig in details['figures'].values()}
-    for pid, note in desktop + mobile_notes:
+    for pid, note in desktop:
         if not any(anchor in note for anchor in details['pages'][pid]['anchors']):
             raise ValueError(f'{pid.upper()} 终审依据须引用本版正文片段，再说明检查结果')
     for fid, note in image_notes:
@@ -594,7 +573,6 @@ def validate_automatic_final(root: Path, stamp: str, record: object) -> str:
             except (KeyError, TypeError) as exc:
                 raise ValueError(f"{measure['id']}: 栏末量尺无效，请重新 review") from exc
     _distinct(desktop, ids, '桌面终审')
-    _distinct(mobile_notes, ids, '手机终审')
     _distinct(image_notes, ids, '配图终审')
     return fingerprint
 

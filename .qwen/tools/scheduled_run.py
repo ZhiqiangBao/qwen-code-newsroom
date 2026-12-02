@@ -470,7 +470,7 @@ def last_record(path: Path) -> dict:
     return {}
 
 
-def mcp_check(journal: Journal, attempt: int) -> None:
+def mcp_check(journal: Journal, attempt: int, required_tools: set[str] | None = None) -> None:
     try:
         from mcp.client.session import ClientSession
         from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -494,7 +494,7 @@ def mcp_check(journal: Journal, attempt: int) -> None:
         names = asyncio.run(asyncio.wait_for(discover(), timeout=20))
     except Exception as exc:
         raise FailedRun(f"编辑台 MCP 握手或列举工具失败（{type(exc).__name__}），详见 {log.name}") from exc
-    missing = REQUIRED_TOOLS - (names & set(desk["includeTools"]))
+    missing = (REQUIRED_TOOLS if required_tools is None else required_tools) - (names & set(desk["includeTools"]))
     if missing:
         raise FailedRun("编辑台缺少候选编审工具：" + "、".join(sorted(missing)))
 
@@ -534,7 +534,53 @@ def collect(journal: Journal, stamp: str, attempt: int, deadline: float) -> dict
     return {"outcome": "no_items", "message": "本次没有新增资料", **summary}
 
 
-def preflight(args, journal: Journal, attempt: int, *, needs_writer: bool = True) -> None:
+def _project_desk_approval_config() -> bytes:
+    """Only approve this project's explicitly allowlisted local desk server."""
+    path = ROOT / ".qwen" / "settings.json"
+    raw = path.read_bytes()
+    config = json.loads(raw.decode("utf-8-sig"))
+    servers = config.get("mcpServers") or {}
+    desk = servers.get("desk") or {}
+    mcp = config.get("mcp") or {}
+    env = desk.get("env") or {}
+    if (set(servers) != {"desk"} or mcp.get("allowed") != ["desk"]
+            or desk.get("command") != "python" or desk.get("args") != ["-u", ".qwen/mcp/server.py"]
+            or desk.get("trust") is not True
+            or env != {"PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            or not (ROOT / ".qwen" / "mcp" / "server.py").is_file()):
+        raise FailedRun("项目 desk 配置不符合白名单，未自动授权；请核对项目设置")
+    return raw
+
+
+def _qwen_desk_ready(args, journal: Journal) -> None:
+    """Approve only a pending, pinned desk config, then verify connection."""
+    config = _project_desk_approval_config()
+    env = {**os.environ, "NO_COLOR": "1"}
+    def listing():
+        result = subprocess.run([args.node, args.qwen_cli, "mcp", "list"], cwd=ROOT, capture_output=True,
+                                timeout=60, creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout.decode("utf-8", errors="replace"))
+        match = re.search(r"(?m)^[^:\r\n]{0,8}\bdesk:[^\r\n]* - ([^\r\n]+)\s*$", output)
+        return result.returncode, match.group(1).strip() if match else "missing"
+    code, status = listing()
+    if not code and status.casefold() == "pending approval":
+        if _project_desk_approval_config() != config:
+            raise FailedRun("项目 desk 配置在授权前变化，未自动授权")
+        approval = subprocess.run([args.node, args.qwen_cli, "mcp", "approve", "desk"], cwd=ROOT,
+                                  capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+        if approval.returncode:
+            raise FailedRun("项目 desk 自动授权未完成，请核对 Qwen 状态")
+        if _project_desk_approval_config() != config:
+            raise FailedRun("项目 desk 配置在授权期间变化，请核对后重新运行")
+        journal.record("mcp", qwen_desk_approval="approved_project_desk")
+        code, status = listing()
+    if code or status.casefold() != "connected":
+        raise FailedRun(f"Qwen 项目 desk 未连接（{status}）；未更改其他服务权限")
+    journal.record("mcp", qwen_desk="connected")
+
+
+def preflight(args, journal: Journal, attempt: int, *, needs_writer: bool = True,
+              required_tools: set[str] | None = None) -> None:
     journal.record("runtime", attempt=attempt)
     paths = [args.node, args.qwen_cli]
     if needs_writer:
@@ -546,19 +592,11 @@ def preflight(args, journal: Journal, attempt: int, *, needs_writer: bool = True
     if code:
         raise FailedRun("Qwen CLI 启动失败", process_exit=code)
     journal.record("mcp")
-    mcp_check(journal, attempt)
-    # Check the running Qwen CLI's project-specific server state even when
-    # writing is unavailable; its own registry may still need approval.
-    listing = subprocess.run([args.node, args.qwen_cli, "mcp", "list"], cwd=ROOT, capture_output=True,
-                             timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
-                             env={**os.environ, "NO_COLOR": "1"})
-    plain = re.sub(r"\x1b\[[0-9;]*m", "", listing.stdout.decode("utf-8", errors="replace"))
-    if listing.returncode or not re.search(r"(?m)^[^:\r\n]{0,8}\bdesk:[^\r\n]* - Connected\s*$", plain):
-        raise FailedRun("Qwen 尚未连接此项目的 desk；部署时核对服务配置和项目专属授权")
-    journal.record("mcp", qwen_desk="connected")
+    _project_desk_approval_config()
+    mcp_check(journal, attempt, required_tools)
+    _qwen_desk_ready(args, journal)
     if not needs_writer:
         return
-    journal.record("mcp", qwen_desk="connected")
     journal.record("writer")
     probe = "import api,json; print(json.dumps(api.preflight(), ensure_ascii=False))"
     code, out, _ = command([sys.executable, "-B", "-c", "import sys; sys.path.insert(0,'.qwen/tools'); " + probe],
@@ -591,7 +629,7 @@ def transient_qwen_exit(out: Path, err: Path) -> bool:
     return False
 
 
-def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: float) -> str:
+def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: float) -> tuple[str, str]:
     """Finish already edited pages through the same checks as the interactive desk."""
     for stage in ("compose", "prepare", "review"):
         remaining = deadline - time.monotonic()
@@ -606,14 +644,172 @@ def finish_saved_layout(journal: Journal, stamp: str, attempt: int, deadline: fl
         code, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", stage, "--date", stamp],
                                journal, name, remaining)
         result = last_record(out)
+        if stage == "compose" and not code and result.get("ok") is True:
+            import draft_proof
+            try:
+                journal.record("compose", reading_proof=draft_proof.save(ROOT, stamp))
+            except (OSError, ValueError) as exc:
+                journal.record("compose", reading_proof_error=str(exc))
         if code or result.get("ok") is not True:
             problems = [result.get("error"), *result.get("errors", []), *result.get("issue", {}).get("errors", [])]
             details = [str(problem) for problem in problems if problem]
             if not details:
-                return f"{stage} 未返回有效结果，回查该环节最近一次输出"
-            shown = "；".join(details[:12])[:1800]
-            return f"{stage} 有 {len(details)} 项未通过：{shown}。回查该环节最近一次完整输出。"
-    return ""
+                return "review", f"{stage} 未返回有效结果，回查该环节最近一次输出"
+            shown = "；".join(details)
+            feedback = result.get("page_feedback") or result.get("measure") or []
+            if feedback:
+                shown += "；逐版量尺：" + json.dumps(feedback, ensure_ascii=False)
+            image_only = all(re.search(r"图片|配图|图像|图位|image|figure", detail, re.I) for detail in details)
+            return ("image_repair" if image_only else "makeup"), f"{stage} 有 {len(details)} 项未通过：{shown}。修正相应版式或图位后重新验收。"
+    return "", ""
+
+
+def restore_pending_layout(journal: Journal, stamp: str, attempt: int, deadline: float) -> str:
+    """Submit a saved complete pages/figures package through the real put gate."""
+    candidates = [ROOT / ".qwen" / "tmp" / f"pending-layout-{stamp}.json",
+                  ROOT / "desk" / "版式" / f"{stamp}.预排.json"]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_bytes()
+            data = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if (not isinstance(data, dict) or data.get("date", stamp) != stamp
+                or not isinstance(data.get("pages"), list) or not data["pages"]
+                or not isinstance(data.get("figures"), list)):
+            continue
+        payload = {key: data[key] for key in ("pages", "figures", "title_suffix") if key in data}
+        try:
+            current_ids = set(edition.load_evidence(ROOT, stamp))
+            def placed(pages):
+                return [sid for page in pages for sid in
+                        [page.get("lead"), *(page.get("articles") or []), *(page.get("shorts") or [])] if sid]
+            old_ids = placed(payload["pages"])
+            if set(old_ids) != current_ids or len(old_ids) != len(current_ids):
+                import copywrite
+                packed = copywrite.pack(ROOT, stamp)
+                plan = page_work.plan(ROOT, stamp, packed)
+                pages = plan.get("pages") or []
+                new_ids = placed(pages)
+                if not plan.get("ok") or set(new_ids) != current_ids or len(new_ids) != len(current_ids):
+                    return "当前稿件无法形成完整有效的预排版式，请调整版面。"
+                page_by_id = {sid: page["id"] for page in pages for sid in placed([page])}
+                # Existing pictures keep their article; only their page follows it.
+                figures = [{**fig, "page": page_by_id[fig["article"]]}
+                           for fig in payload["figures"]
+                           if isinstance(fig, dict) and fig.get("article") in page_by_id]
+                payload = {**payload, "pages": pages, "figures": figures}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return "当前阵容或预排版式无法核对：" + str(exc)
+        signature = hashlib.sha256(raw + edition.issue_digest(ROOT, stamp).encode("utf-8")).hexdigest()
+        if signature in journal.data.get("pending_layout_failures", []):
+            return "预排图文包此前未通过正式 put；请按反馈修正后重试。"
+        journal.record("put", pending_layout=path.relative_to(ROOT).as_posix())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FailedRun("本次运行时间已用尽")
+        fd, temp_name = tempfile.mkstemp(prefix=".pending-layout-", suffix=".json", dir=journal.path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, ensure_ascii=False)
+            code, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "put", "--date", stamp,
+                                    "--kind", "版式", "--body-file", temp_name], journal,
+                                   f"pending-put-{attempt}", remaining)
+            result = last_record(out)
+        finally:
+            Path(temp_name).unlink(missing_ok=True)
+        if not code and result.get("ok") is True:
+            return ""
+        failures = list(journal.data.get("pending_layout_failures", []))
+        failures.append(signature)
+        journal.record("put", pending_layout_failures=failures,
+                       pending_layout_error=str(result.get("error") or "正式 put 未通过")[:1000])
+        return "预排图文包未通过正式 put：" + str(result.get("error") or "请核对版式与配图")
+    return "没有可直接提交的完整预排图文包，请安排版式与配图。"
+
+
+@contextmanager
+def layout_lock(stamp: str):
+    """Serialize both entry points while a candidate is composed or reviewed."""
+    import msvcrt
+    folder = ROOT / "schedule" / stamp
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "layout.lock").open("a+b") as handle:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise ActiveToolDeferred("本刊版面正在生成或视觉复核，请等待该次完成") from exc
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _failed_layout_result(stamp: str) -> str:
+    """Reuse only a failed review for the unchanged complete candidate and inputs."""
+    folder = ROOT / "desk" / "版面" / stamp
+    candidate = folder / "候选"
+    receipt_path = folder / "layout.json"
+    try:
+        if receipt_path.stat().st_mtime_ns < (ROOT / ".qwen" / "tools" / "review.py").stat().st_mtime_ns:
+            return ""
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))
+        result = receipt.get("result") or {}
+        if (result.get("ok") is not False or not isinstance(result.get("errors"), list)
+                or not result["errors"] or receipt.get("fingerprint") != manifest.get("fingerprint")
+                or manifest.get("date") != stamp or manifest.get("evidence") != edition.issue_digest(ROOT, stamp)
+                or manifest.get("editor_inputs") != publish._editor_hashes(
+                    ROOT, publish._editor_files(ROOT, stamp, selected_only=manifest.get("editor_scope") == "selected"))):
+            return ""
+        files = {}
+        for name, digest in manifest["files"].items():
+            path = (candidate / name).resolve()
+            if not path.is_relative_to(candidate.resolve()) or not path.is_file():
+                return ""
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                return ""
+            files[name] = data
+        html, assets = publish._package(ROOT, stamp, (ROOT / f"{stamp}.html").read_text(encoding="utf-8"))
+        if {"index.html": html.encode("utf-8"), **assets} != files:
+            return ""
+        return ("；".join(str(error) for error in result["errors"])
+                + ("；逐版量尺：" + json.dumps(result.get("page_feedback") or result.get("measure"), ensure_ascii=False)
+                   if result.get("page_feedback") or result.get("measure") else ""))
+    except (OSError, ValueError, TypeError, KeyError, UnicodeError):
+        return ""
+
+
+def prepare_layout(journal: Journal, stamp: str, attempt: int, deadline: float) -> tuple[object, str, str]:
+    with layout_lock(stamp):
+        try:
+            edition.require_current_layout(ROOT, stamp)
+        except (OSError, ValueError):
+            reason = restore_pending_layout(journal, stamp, attempt, deadline)
+            if reason:
+                return None, "makeup", reason
+            try:
+                edition.require_current_layout(ROOT, stamp)
+            except (OSError, ValueError) as exc:
+                return None, "makeup", str(exc)
+        try:
+            return publish.receipt_context(ROOT, stamp), "", ""
+        except (OSError, ValueError, TypeError, KeyError):
+            previous = _failed_layout_result(stamp)
+            if previous:
+                return None, "makeup", "同一候选的视觉复核已失败：" + previous + "。修正对应版面后再复核。"
+            stage, reason = finish_saved_layout(journal, stamp, attempt, deadline)
+            if reason:
+                return None, stage, reason
+            try:
+                return publish.receipt_context(ROOT, stamp), "", ""
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                return None, "review", f"视觉复核后无法确认候选：{exc}"
 
 
 def record_desk_progress(journal: Journal, stamp: str) -> None:
@@ -839,17 +1035,6 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
         if recovery["open_slots"]:
             plan = page_work.save(ROOT, stamp, packed, recovery)
         packed = copywrite.pack(ROOT, stamp)
-    source_report = _source_report_current(stamp)
-    source_rows = _actionable_source_rows(source_report)
-    if source_rows:
-        detail = {"对应当前入选证据的来源状态": source_rows,
-                  "来源检查已完成": bool(source_report and source_report.get("complete")),
-                  "当前空位": recovery.get("open_slots", []),
-                  "预排建议": ({"路径": plan["path"], "字数缺口": plan["issue_shortfall"],
-                               "角色与采访线": plan["budget_advice"]["slots"],
-                               "原线版位阻碍": plan["budget_advice"].get("original_line_blockers", []),
-                               "逐版待办": plan["budget_advice"]["actions"]} if plan else None)}
-        return {}, "source_repair", json.dumps(detail, ensure_ascii=False)
     if recovery["open_slots"]:
         return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "全刊现缺字数": plan["issue_shortfall"],
                                          "各空位建议约稿字数": plan["suggested_target_chars"],
@@ -861,45 +1046,77 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
     if quality.get("ok") is not True:
         summary = {key: quality.get(key) for key in ("errors", "pending_ids", "action")}
         return {}, "copy", "按 pack 的缺口仅处理对应稿件，补证或换题后复验。\n" + json.dumps(summary, ensure_ascii=False)
+    try:
+        import copy_review
+        preflight_rows = copy_review.inputs(ROOT, stamp)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {}, "copy_preflight", "逐稿预审状态无法读取：" + str(exc)
+    pending = preflight_rows.get("pending_ids") or []
+    rows = preflight_rows.get("drafts") or {}
+    unchecked = [sid for sid in pending if (rows.get(sid) or {}).get("review_status") not in {"待核", "硬伤"}]
+    if unchecked:
+        batch = unchecked[:6]
+        return {}, "copy_preflight", json.dumps({"pending_ids": batch}, ensure_ascii=False)
+    if pending:
+        batch = pending[:6]
+        return {}, "copy_revision", json.dumps({"pending_ids": batch,
+                   "feedback": {sid: str(rows[sid].get("reason") or "")[:500]
+                                for sid in batch if sid in rows}}, ensure_ascii=False)
     pagination = page_work.plan(ROOT, stamp, packed)
     if not pagination["ok"]:
         return {}, "rebudget", json.dumps({"actions": pagination["actions"],
                                             "revision_plan": pagination.get("revision_plan")}, ensure_ascii=False)
-    if not (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
-        return {}, "makeup", "pack.pagination.pages 给出按实际稿量验算的各版组合；编排工位安排合格配图，提交 pages 与 figures 后复验。"
     try:
-        edition.require_current_layout(ROOT, stamp)
-    except ValueError as exc:
-        return {}, "makeup", str(exc)
-    try:
-        context = publish.receipt_context(ROOT, stamp)
-    except (OSError, ValueError, TypeError, KeyError):
-        blocker = finish_saved_layout(journal, stamp, attempt, deadline)
-        if blocker:
-            return {}, "review", blocker
-        result = publish.final_status(ROOT, stamp)
-        if result.get("ok"):
-            return result, "delivery", ""
-        context = publish.receipt_context(ROOT, stamp)
+        context, blocked_stage, blocker = prepare_layout(journal, stamp, attempt, deadline)
+    except ActiveToolDeferred as exc:
+        return {}, "copy_busy", str(exc)
+    if blocker:
+        return {}, blocked_stage, blocker
+    # A saved layout or the just-completed review may have made an already
+    # signed candidate deliverable; recheck rather than opening a new session.
+    result = publish.final_status(ROOT, stamp)
+    if result.get("ok"):
+        return result, "delivery", ""
     fingerprint, stories, _, figures = context
     folder = ROOT / "desk" / "版面" / stamp
     receipt_path = folder / "核稿.json"
     try:
-        receipt_data = receipt_path.read_bytes()
-        receipt_record = json.loads(receipt_data.decode("utf-8-sig"))
-        publish.validate_receipt(receipt_record, stamp, fingerprint, "核稿", stories, root=ROOT)
-        rejected = [{"id": sid, "status": item["status"], "basis": item.get("basis", "")}
-                    for sid, item in receipt_record["items"].items()
-                    if item.get("status") in {"硬伤", "待核"}]
-        if rejected:
-            story_map = edition.load_evidence(ROOT, stamp)
-            digest_rows = [{**item, "evidence_digest": edition.story_digest(story_map[item["id"]])}
-                           for item in rejected if item["id"] in story_map]
-            if digest_rows:
-                return {}, "source_repair", json.dumps({"核稿具体退回": digest_rows,
-                    "当前候选指纹": fingerprint,
-                    "核稿回执 SHA-256": hashlib.sha256(receipt_data).hexdigest(),
-                    "修复顺序": "按退回依据先核对原件并定向修订；确实无法支持时才按 copy_review 有据撤稿，随后补入合格备选。"}, ensure_ascii=False)
+        prior_receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+        publish.validate_receipt(prior_receipt, stamp, fingerprint, "核稿", stories, require_pass=True, root=ROOT)
+        copy_receipt_ready = True
+    except (OSError, ValueError, TypeError, KeyError):
+        copy_receipt_ready = False
+    if not copy_receipt_ready:
+        try:
+            publish.validate_receipt(prior_receipt, stamp, fingerprint, "核稿", stories, root=ROOT)
+            rejected = {sid: item.get("basis", "") for sid, item in prior_receipt["items"].items()
+                        if item.get("status") in {"硬伤", "待核"}}
+            if rejected:
+                return {}, "copy_revision", json.dumps({"pending_ids": list(rejected)[:6],
+                           "feedback": {sid: str(rejected[sid])[:500] for sid in list(rejected)[:6]}}, ensure_ascii=False)
+        except (UnboundLocalError, OSError, ValueError, TypeError, KeyError):
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FailedRun("本次运行时间已用尽")
+        _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "put", "--date", stamp,
+                             "--kind", "核稿", "--body", '{"operation":"project_preflight"}'],
+                            journal, f"project-copy-{attempt}", remaining)
+        projected = last_record(out)
+        if projected.get("code") == "copy_preflight_pending":
+            return {}, "copy_preflight", json.dumps({"pending_ids": (projected.get("pending_ids") or [])[:6]}, ensure_ascii=False)
+        if projected.get("ok") is True:
+            result = publish.final_status(ROOT, stamp)
+            if result.get("ok"):
+                return result, "delivery", ""
+    image_receipt = folder / "核图.json"
+    try:
+        image_record = json.loads(image_receipt.read_text(encoding="utf-8-sig"))
+        publish.validate_receipt(image_record, stamp, fingerprint, "核图", figures, root=ROOT)
+        rejected_images = {fid: item.get("basis", "") for fid, item in image_record["items"].items()
+                           if item.get("status") in {"硬伤", "待核"}}
+        if rejected_images:
+            return {}, "image_repair", json.dumps({"待修图位": rejected_images, "指纹": fingerprint}, ensure_ascii=False)
     except (OSError, ValueError, TypeError, KeyError):
         pass
     repairs = {}
@@ -1162,7 +1379,6 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
         return {"outcome": "reused", "fingerprint": result["fingerprint"], "index": result["index"]}
     # A writer outage has a separate recovery path. It cannot invalidate
     # selection, image work or a review of drafts already on disk.
-    start_saved_source_check(stamp)
     preflight(args, journal, attempt, needs_writer=False)
     if stage == "copy":
         result, stage, reason = advance_copy(journal, stamp, attempt, 0, deadline, hard_deadline)
@@ -1173,7 +1389,6 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                                                  result, stage, reason)
     if result.get("ok"):
         return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
-    start_saved_source_check(stamp)
     brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
     pending = pending_path(stamp, "candidate")
     previous_action = ""
@@ -1248,7 +1463,6 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                         reason = json.dumps({"revised_story": fit_result, "revision_plan": fit_plan,
                                              "error": "正式修订结果与本次数值计划不一致，已重验本期；交编辑核对后再处理。"},
                                             ensure_ascii=False)
-                    start_saved_source_check(stamp)
                     continue
                 fit_layout_stalled.add(fit_condition)
                 journal.record("fit_layout", fit_layout_stalled_conditions=sorted(fit_layout_stalled))
@@ -1282,7 +1496,19 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                   "若是回执退回，由相应独立工位打开原件或指定校样，补实证后复核。" if alternate else "")
         prompt = (f"刊头日期：{stamp}\n当前环节：{stage}\n本轮待办：{reason}\n{action}\n"
                   f"接续当前刊期已落盘成果。{brief}")
-        if stage == "reserve":
+        if stage == "copy_preflight":
+            prompt = (f"你是《星期时报》{stamp} 的独立逐稿核稿协调员。仅处理下列未通过预审的稿件：{reason}。"
+                      "对不同 ID 可并行交独立核稿工位；逐稿调用 review_inputs(group='drafts',id=稿号)，"
+                      "打开实际正文及该稿已存来源，逐项核对并用 put(kind='稿件预审') 保存真实回执，"
+                      "写明实际正文锚点、来源定位和具体依据；有问题如实标待核或硬伤，不得编造通过。"
+                      "保留其他稿件的有效回执。完成后交调度器决定下一步。")
+        elif stage == "copy_revision":
+            prompt = (f"你是《星期时报》{stamp} 的退修协调员。只处理这些逐稿预审退回：{reason}。"
+                      "先读取对应 ID 的 review_inputs(group='drafts')，保留原稿哈希和具体退回依据，"
+                      "对每稿调用 select 的 revise_story，传该稿当前 evidence_digest 和完整当前 story；"
+                      "正式修订服务负责把原文与意见交回原写手。只修退回稿，不修改其他稿或制造事实。"
+                      "修回后交独立核稿重新检查该稿；写手服务不可用或截断不是稿件不合格。")
+        elif stage == "reserve":
             prompt = (f"你是《星期时报》{stamp} 的备稿编辑。正式撤稿已经生效，当前待补版位：{reason}。"
                       "先看 pack.page_work.budget_advice 的当前版位、采访线与缺口，再查本期各线 feed。"
                       "从 feed 返回的备选线索和已存原件起步；待归线或缺日期的材料先查原件。"
@@ -1314,7 +1540,18 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                        "有新事实则更新对应证据与篇幅，使用 copy_lineup 对该篇返工；证据不足则用本期其他已核备稿调整阵容。"
                        "若待办注明 fit-layout 数值条件已失败、待补证或达到两轮上限，不要重放同条件；先处理新证据或重新核验整刊分版。"
                        "保留其他已成稿、快讯与独版重稿。再次 pack 得到 pagination.ok 后把 pages 移交排版工位。")
+        if stage == "image_repair":
+            prompt += ("\n由配图工位只处理上述退回的图位；核对图片文件、来源和与原稿的对应，"
+                       "保留其他合格配图及版式。使用正式 put 提交修正，不得编造图源或改稿；"
+                       "调度器会重跑受影响候选的正式检查。")
         if stage == "makeup":
+            prompt += ("\n本轮只处理版式和图片：重新 pack，核对各版稿号及图位，使用正式 put 提交完整 pages 和 figures；"
+                       "修正缺图、图片无法访问或图文搭配不合格的问题，不要改稿或发布。"
+                       "按 rules/处理策略.md 的版面退修，对所有退回版结合量尺先处理严重问题；轻微超限可先试 pages[].spacing=compact 并复验，"
+                       "严重超限或大图失衡须移稿、调图或拆版，不用压缩掩盖问题；"
+                       "必要缩编交正式修订工位，短版只补已审短讯或合规相关配图。只动受影响版，"
+                       "保留稿件全文及可读字号；没有正式稿件时不得声称修好。"
+                       "不要自行启动 compose、prepare 或 review；调度器会串行执行并反馈视觉结果。")
             pending_layout = ROOT / ".qwen" / "tmp" / f"pending-layout-{stamp}.json"
             if pending_layout.is_file():
                 prompt += (f"\n发现本刊待恢复版式记录 {pending_layout.relative_to(ROOT).as_posix()}。先重新 pack 并核对其中稿号与当前入选阵容、"
@@ -1361,7 +1598,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
         timeout_error = None
         try:
             code, out, err = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash",
-                                      "-p", prompt, "--approval-mode", "auto-edit",
+                                      "-p", prompt, "--approval-mode", "auto-edit", "--allowed-mcp-server-names", "desk",
                                       "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "stream-json"],
                                      journal, f"qwen-{attempt}-{turn}", command_budget,
                                      progress=lambda: record_desk_progress(journal, stamp), editor_stream=True,
@@ -1386,7 +1623,6 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                                                          result, stage, reason)
             if result.get("ok"):
                 return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
-            start_saved_source_check(stamp)
             continue
         journal.record("candidate_review", process_exit=code, feedback_turn=turn)
         early_handoff = handoff_signal.get("completed") is True
@@ -1405,8 +1641,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
             raise FailedRun(f"{stage} 本轮协作时段已用尽且没有可核验进展：{reason}")
         if alternate and state == (stage, reason, progress_after):
             raise FailedRun(f"{stage} 替代路径仍受阻：{reason}", process_exit=code)
-        start_saved_source_check(stamp)
-    raise FailedRun(f"本轮时间已用尽，从 {stage} 继续：{reason}")
+        raise FailedRun(f"本轮时间已用尽，从 {stage} 继续：{reason}")
 
 
 def pending_path(stamp: str, mode: str) -> Path:
@@ -1452,12 +1687,148 @@ def old_candidates(stamp: str) -> list[str]:
     return [name for _, name in sorted(candidates)]
 
 
+def review_reading_proof(journal: Journal, stamp: str, current: dict) -> dict | None:
+    """Measure the saved reading proof separately; it never creates a receipt."""
+    import review
+    source = ROOT / f"待审样报-{stamp}.html"
+    if not source.is_file():
+        return None
+    folder = ROOT / "desk" / "版面" / stamp / "待审量尺"
+    record_path = folder / "待审量尺.json"
+    with layout_lock(stamp):
+        raw = source.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        version = hashlib.sha256(Path(review.__file__).read_bytes()).hexdigest()
+        text = raw.decode("utf-8-sig")
+        # Only reuse a self-contained proof; mutable linked assets require re-rendering.
+        images = re.findall(r"<img\b[^>]*\bsrc=[\"']([^\"']+)", text, re.I)
+        linked_css = re.search(r"<link\b[^>]*\brel=[\"']stylesheet[\"']", text, re.I)
+        css_urls = re.findall(r"url\(\s*[\"']?([^)'\"]+)", text, re.I)
+        external_script = re.search(r"<script\b[^>]*\bsrc=", text, re.I)
+        reusable = (not linked_css and not external_script and not re.search(r"@import\b", text, re.I)
+                    and all(url.startswith("data:") for url in images + css_urls))
+        try:
+            saved = json.loads(record_path.read_text(encoding="utf-8"))
+            matches = (reusable and saved.get("input_sha256") == digest and saved.get("review_code_sha256") == version
+                       and saved.get("publishable") is False and isinstance(saved.get("result"), dict)
+                       and saved["result"].get("n", 0) > 0
+                       and len(saved["result"].get("measure", [])) == saved["result"]["n"])
+            for item in saved.get("result", {}).get("measure", []):
+                files = [{"path": item.get("page"), "sha256": item.get("sha256")}, *item.get("mobile_proofs", [])]
+                for entry in files:
+                    name, expected = entry.get("path"), entry.get("sha256")
+                    path = (folder / str(name)).resolve()
+                    if (not isinstance(name, str) or not path.is_relative_to(folder.resolve()) or not path.is_file()
+                            or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                        matches = False
+            if matches:
+                return {"outcome": "reading_proof_reviewed", "publishable": False, "cached": True,
+                        "index": source.relative_to(ROOT).as_posix(), "input_sha256": digest,
+                        "layout": record_path.relative_to(ROOT).as_posix(), "visual_ok": saved["result"].get("ok") is True,
+                        "visual_errors": saved["result"].get("errors") or ([saved["result"]["error"]] if saved["result"].get("error") else []),
+                        "current_quality": current}
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        journal.record("reading_proof_review", input_sha256=digest)
+        result = review.run(source, folder)
+        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+            raise FailedRun("待审样报在量尺期间变化；请重新检查")
+        record = {"date": stamp, "kind": "待审阅读样报量尺", "publishable": False,
+                  "input_sha256": digest, "review_code_sha256": version,
+                  "checked_at": now().isoformat(), "result": result}
+        publish._atomic_write(record_path, json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8"))
+        return {"outcome": "reading_proof_reviewed", "publishable": False, "cached": False,
+                "index": source.relative_to(ROOT).as_posix(), "input_sha256": digest,
+                "layout": record_path.relative_to(ROOT).as_posix(), "visual_ok": result.get("ok") is True,
+                "visual_errors": result.get("errors") or ([result["error"]] if result.get("error") else []),
+                "current_quality": current}
+
+
+def layout_only(args, journal: Journal, stamp: str, deadline: float) -> dict:
+    """Prepare and measure this edition without selecting, writing or delivering."""
+    import copywrite
+    # A valid reviewed formal candidate always takes precedence over a reading proof.
+    with layout_lock(stamp):
+        try:
+            context = publish.receipt_context(ROOT, stamp)
+        except (OSError, ValueError, TypeError, KeyError):
+            context = None
+    if context:
+        fingerprint, _, pages, _ = context
+        return {"outcome": "layout_reviewed", "fingerprint": fingerprint, "pages": pages,
+                "index": f"desk/版面/{stamp}/候选/index.html",
+                "layout": f"desk/版面/{stamp}/layout.json"}
+    try:
+        packed = copywrite.pack(ROOT, stamp)
+        quality = packed.get("quality", {})
+        slots = lineup_recovery.status(ROOT, stamp).get("open_slots", [])
+        current = {"ok": quality.get("ok") is True, "body_chars": quality.get("body_chars"),
+                   "pending_ids": quality.get("pending_ids", []), "errors": quality.get("errors", []),
+                   "open_slots": slots}
+        plan = page_work.plan(ROOT, stamp, packed) if current["ok"] and not slots else {"ok": False}
+        if not current["ok"] or slots or not plan.get("ok"):
+            current["pagination_errors"] = plan.get("actions", [])
+            result = review_reading_proof(journal, stamp, current)
+            if result:
+                return result
+            raise FailedRun("当前阵容未满足正式排版要求，且没有同刊待审样报可检查")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        current = {"ok": False, "error": str(exc)}
+        result = review_reading_proof(journal, stamp, current)
+        if result:
+            return result
+        raise FailedRun("当前稿件无法核对，且没有同刊待审样报可检查：" + str(exc)) from exc
+    context, stage, reason = prepare_layout(journal, stamp, 1, deadline)
+    if not context:
+        current["formal_layout_blocker"] = reason
+    if not context and stage in {"makeup", "image_repair"}:
+        import shutil
+        args.node = args.node or shutil.which("node")
+        if not args.qwen_cli:
+            shim = shutil.which("qwen")
+            if shim:
+                candidate = (Path(shim).parent / ".." / "@qwen-code" / "qwen-code" / "cli-entry.js").resolve()
+                if candidate.is_file():
+                    args.qwen_cli = str(candidate)
+        try:
+            preflight(args, journal, 1, needs_writer=False, required_tools={"pack", "put", "compose", "prepare", "review", "images", "figure"})
+        except (FailedRun, OSError, subprocess.TimeoutExpired) as exc:
+            current["formal_layout_blocker"] = f"{reason}；排版工位不可用：{exc}"
+            fallback = review_reading_proof(journal, stamp, current)
+            if fallback:
+                return fallback
+            raise
+        remaining = int(deadline - time.monotonic())
+        if remaining < 60:
+            raise FailedRun("时间不足以安全启动版面工位：" + reason)
+        prompt = (f"你是《星期时报》{stamp} 排版与图片编辑。正式校验反馈：{reason}。"
+                  "先 pack，使用现有稿件、已有预排 pages 和合格配图；只修正受影响的版式或图位，"
+                  "以正式 put 提交 pages 和 figures。不得选择、编写、修改稿件或发布。"
+                  "随后由调度器执行 compose、prepare 和 review。")
+        with layout_lock(stamp):
+            code, out, _ = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash", "-p", prompt,
+                                    "--approval-mode", "auto-edit", "--allowed-mcp-server-names", "desk", "--max-wall-time", f"{remaining}s",
+                                    "--max-tool-calls", "150", "--output-format", "stream-json"],
+                                   journal, "layout-editor", remaining, editor_stream=True)
+        context, stage, reason = prepare_layout(journal, stamp, 2, deadline)
+    if not context:
+        current["formal_layout_blocker"] = reason
+        fallback = review_reading_proof(journal, stamp, current)
+        if fallback:
+            return fallback
+        raise FailedRun(f"{stage or 'review'}：{reason}")
+    fingerprint, _, pages, _ = context
+    return {"outcome": "layout_reviewed", "fingerprint": fingerprint, "pages": pages,
+            "index": f"desk/版面/{stamp}/候选/index.html",
+            "layout": f"desk/版面/{stamp}/layout.json"}
+
+
 def run_one(args, stamp: str, mode: str, seconds: int, hard_deadline: float | None = None) -> dict:
     journal = Journal(stamp, mode)
     try:
-        with (nullcontext() if mode == "check" else edition_lock(stamp)):
+        with (nullcontext() if mode in {"check", "layout"} else edition_lock(stamp)):
             try:
-                if mode != "check":
+                if mode not in {"check", "layout"}:
                     reconcile_interrupted(journal, stamp)
                     journal.record("startup", lock_acquired=True)
                 journal.record("startup", attempt=1, process_exit=None)
@@ -1483,6 +1854,8 @@ def run_one(args, stamp: str, mode: str, seconds: int, hard_deadline: float | No
                 elif mode == "check":
                     preflight(args, journal, 1)
                     outcome = {"outcome": "dependencies_ready"}
+                elif mode == "layout":
+                    outcome = layout_only(args, journal, stamp, deadline)
                 else:
                     try:
                         outcome = candidate(args, journal, stamp, 1, deadline, hard_deadline)
@@ -1511,7 +1884,7 @@ def run_one(args, stamp: str, mode: str, seconds: int, hard_deadline: float | No
                 journal.record("complete", "succeeded", exit_code=0, **outcome)
             except Exception as exc:
                 reason = "子进程超过运行时限" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
-                if mode == "check":
+                if mode in {"check", "layout"}:
                     journal.record(journal.data["stage"], "failed", exit_code=1, error=reason)
                 else:
                     failed_stage = journal.data["stage"]
@@ -1522,8 +1895,8 @@ def run_one(args, stamp: str, mode: str, seconds: int, hard_deadline: float | No
                                    resume="按原周期恢复", process_exit=getattr(exc, "process_exit", None))
     except Exception as exc:
         # Lock contention leaves the owner's pending state untouched.
-        journal.record(journal.data["stage"], "failed" if mode == "check" else "deferred",
-                       exit_code=1 if mode == "check" else 0, error=str(exc), resume="按原周期恢复")
+        journal.record(journal.data["stage"], "failed" if mode in {"check", "layout"} else "deferred",
+                       exit_code=1 if mode in {"check", "layout"} else 0, error=str(exc), resume="按原周期恢复")
     print(json.dumps({**journal.data, "log": str(journal.path)}, ensure_ascii=True))
     return journal.data
 
@@ -1571,7 +1944,7 @@ def deliver_last_reviewed(stamp: str, deadline: float) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="星期时报定时任务")
     parser.add_argument("--date")
-    parser.add_argument("--mode", choices=("collect", "candidate", "check"), default="candidate")
+    parser.add_argument("--mode", choices=("collect", "candidate", "check", "layout"), default="candidate")
     parser.add_argument("--node")
     parser.add_argument("--qwen-cli")
     parser.add_argument("--writer-config")

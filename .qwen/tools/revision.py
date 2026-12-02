@@ -144,6 +144,24 @@ def _check_fact_changes(old: dict, new: dict, old_report: dict, new_report: dict
             raise ValueError(f"新增事实 {index} 的引用须匹配已归档原件")
 
 
+def failed_revision(root: Path, stamp: str, sid: str, digest: str, *,
+                    cause: str, receipt_sha256: str = "") -> dict | None:
+    """Return a real failed revision for the current evidence and original draft."""
+    _, draft, _, ledger = _paths(root, stamp, sid)
+    if not draft.is_file():
+        return None
+    draft_hash = _hash(draft.read_bytes())
+    for entry in _read_json(ledger).get("requests", {}).values():
+        if (entry.get("status") == "failed_quality" and entry.get("expected_digest") == digest
+                and entry.get("original_draft_sha256") == draft_hash
+                and isinstance(entry.get("feedback"), str) and entry["feedback"].strip()
+                and ((cause == "missing_source" and entry.get("source_status") == "missing")
+                     or (cause == "copy_review" and receipt_sha256
+                         and entry.get("review_receipt_sha256") == receipt_sha256))):
+            return {"request": entry.get("request"), "feedback": entry["feedback"]}
+    return None
+
+
 def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, *,
            min_chars: int = 0, max_chars: int = 2800) -> dict:
     """Revise one selected story, generating the draft internally and committing together.
@@ -174,6 +192,15 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
             old = stories.get(sid)
             if old is None:
                 raise ValueError("稿件不在当前入选阵容")
+            # Only a current, hash-bound, actually returned preflight may direct
+            # this draft back to its original writer.
+            import copy_review
+            preflight = copy_review.inputs(root, stamp, sid)['drafts'][sid]
+            preflight_feedback = (preflight.get('reason', '') if preflight.get('review_status') in {'待核', '硬伤'}
+                                  and preflight.get('evidence_digest') == expected_digest else '')
+            if preflight_feedback:
+                request = edition.story_digest({'request': request, 'draft_sha256': preflight['draft_sha256'],
+                                                'preflight_feedback': preflight_feedback})
             log = _read_json(ledger_path)
             entry = log.setdefault("requests", {}).get(request, {})
             if (entry.get("status") == "committed" and edition.story_digest(old) == entry.get("new_digest")
@@ -191,7 +218,7 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                 quality_report = copywrite.edition_quality_readonly(root, stamp, stories)
                 packed = {"quality": quality_report, "items": copywrite._packed_items(root, stamp, stories)}
                 pagination = page_work.plan(root, stamp, packed, stories=stories) if quality_report.get("ok") else {"ok": False}
-                if quality_report.get("ok") and pagination.get("ok") and old_row["status"] not in {"missing", "needs_review"}:
+                if quality_report.get("ok") and pagination.get("ok") and old_row["status"] not in {"missing", "needs_review"} and not preflight_feedback:
                     raise ValueError("当前无开放版位、正文分版缺口或该稿待核来源，请走正常编辑流程")
             revised_document = {**document, "stories": [story if row["id"] == sid else row for row in document["stories"]]}
             revised_report = source_archive.evidence_report(root, stamp, document=revised_document)
@@ -209,35 +236,101 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
             if not draft_path.is_file():
                 raise ValueError("当前稿件不存在，不能进行保留原稿的修订")
             old_draft = draft_path.read_bytes()
+            if preflight_feedback and preflight.get('draft_sha256') != _hash(old_draft):
+                raise ValueError("预审退回后原稿已变化，请重新核稿")
             old_quality = lineup_recovery._draft_check(old, old_draft.decode("utf-8-sig"))
             old_evidence = evidence_path.read_bytes()
             attempts = entry.get("attempts", 0)
             if type(attempts) is not int or attempts < 0:
                 raise ValueError("修订次数记录无效")
+            # Interrupted calls and service failures have no completed quality feedback.
+            if entry.get("status") == "in_flight" and attempts:
+                attempts -= 1
             if attempts >= 2:
                 return {"ok": False, "id": sid, "code": "revision_exhausted", "attempts": attempts,
                         "error": "同一证据与篇幅条件已用尽两轮修订，请补充证据或换题"}
-            log["requests"][request] = {"attempts": attempts + 1, "status": "in_flight"}
+            receipt_path = root / "desk" / "版面" / stamp / "核稿.json"
+            receipt_hash = _hash(receipt_path.read_bytes()) if receipt_path.is_file() else ""
+            log["requests"][request] = {"attempts": attempts + 1, "status": "in_flight",
+                                        "source_status": old_row["status"],
+                                        "review_receipt_sha256": receipt_hash,
+                                        "request": request, "expected_digest": expected_digest,
+                                        "original_draft_sha256": _hash(old_draft)}
             _json_write(ledger_path, log)
             allow_short = story["kind"] == "分析" and any(
                 slot.get("requires_heavy") and slot.get("kind") in {"普通", "深挖"}
                 and not slot.get("headline") for slot in state["open_slots"])
         target = min(max_chars, max(min_chars, copywrite._target(story)))
-        _, prior_body = copywrite.parse_front(old_draft.decode("utf-8-sig"))
+        old_meta, prior_body = copywrite.parse_front(old_draft.decode("utf-8-sig"))
         prior_body = copywrite.clean_copy_body(prior_body)
+        issues = [f"事实 {row['number']}：{row['status']}；{row.get('action', '')}"
+                  for row in old_row.get("facts", []) if row.get("status") in {"missing", "needs_review"}]
+        if preflight_feedback:
+            issues.append("稿件预审退回：" + preflight_feedback.strip())
+        if receipt_hash:
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+                item = receipt.get("items", {}).get(sid, {})
+                if item.get("status") in {"硬伤", "待核"} and isinstance(item.get("basis"), str):
+                    issues.append("核稿退回：" + item["basis"].strip())
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        role = "analysis" if story["kind"] == "分析" else "ordinary"
+        primary = ""
+        try:
+            import api
+            primary = api.route_for_tag(role, old_meta.get("via") or "")
+            routes = set(api.eligible_routes(role))
+            if primary not in routes:
+                primary = ""
+            exclude = routes - {primary} if primary else set()
+        except (OSError, ValueError, TypeError):
+            primary, exclude = "", set()
+        if not primary:
+            return {"ok": False, "id": sid, "code": "writer_service_failure", "error": "无法确认原写手线路，退修暂停"}
+        return_path = ledger_path.with_name(f"{sid}.{request}.return.json")
         result = copywrite._draft_story(root, story, chars=target, minimum_chars=min_chars,
                                         recovery=True, allow_short_analysis=allow_short,
+                                        exclude_routes=exclude, preferred_route=primary,
+                                        editorial_feedback="\n".join(issues), return_path=return_path,
                                         maximum_chars=max_chars, prior_body=prior_body)
+        def record_failure(feedback: str) -> None:
+            # Only persist feedback while the original assignment and draft are unchanged.
+            with edition.assignment_lock(root, stamp):
+                if (evidence_path.read_bytes() != old_evidence or not draft_path.is_file()
+                        or draft_path.read_bytes() != old_draft):
+                    return
+                current_log = _read_json(ledger_path)
+                entry = current_log.get("requests", {}).get(request, {})
+                entry.update(status="failed_quality", feedback=feedback)
+                _json_write(ledger_path, current_log)
+
         if not result.get("ok"):
+            # _draft_story attaches quality only after receiving and evaluating text;
+            # transport errors, missing evidence and empty responses are not a failed rewrite.
+            if (isinstance(result.get("quality"), dict)
+                    and result["quality"].get("body_chars", 0) > 0 and result.get("error")):
+                record_failure(result["error"])
+                return_path.unlink(missing_ok=True)
             return {"ok": False, "id": sid, "code": result.get("code") or "revision_failed",
                     "error": result.get("error") or "写稿失败", "attempts": attempts + 1}
         draft_text = result.get("draft")
-        quality = lineup_recovery._draft_check(story, draft_text)
+        if (not isinstance(draft_text, str) or not draft_text.strip()
+                or not copywrite.parse_front(draft_text)[1].strip()):
+            return {"ok": False, "id": sid, "code": "revision_empty", "error": "写稿未返回正文", "attempts": attempts + 1}
+        try:
+            quality = lineup_recovery._draft_check(story, draft_text)
+        except ValueError as exc:
+            record_failure(str(exc))
+            return {"ok": False, "id": sid, "code": "revision_quality", "error": str(exc), "attempts": attempts + 1}
         if story["kind"] == "分析" and quality["body_chars"] < 350:
+            record_failure("常规分析正文不足 350 字")
             return {"ok": False, "id": sid, "code": "revision_length", "error": "常规分析正文不足 350 字", "attempts": attempts + 1}
         if old["kind"] in {"分析", "深挖"} and old_quality["han"] >= 2500 and quality["han"] < 2500:
+            record_failure("原重稿须保留至少 2500 个汉字")
             return {"ok": False, "id": sid, "code": "revision_heavy", "error": "原重稿须保留至少 2500 个汉字", "attempts": attempts + 1}
         if not min_chars <= quality["body_chars"] <= max_chars:
+            record_failure(f"修订正文 {quality['body_chars']} 字，不在 {min_chars}–{max_chars} 字范围内")
             return {"ok": False, "id": sid, "code": "revision_length",
                     "error": f"修订正文 {quality['body_chars']} 字，不在 {min_chars}–{max_chars} 字范围内",
                     "attempts": attempts + 1}
@@ -262,6 +355,7 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
             except BaseException:
                 _recover_locked(root, stamp)
                 raise
+        return_path.unlink(missing_ok=True)
         return {"ok": True, "id": sid, "digest": edition.story_digest(story),
                 "body_chars": quality["body_chars"], "layout_stale": True,
                 "action": "重新预算、分版并重新核稿、核图和终审。"}

@@ -268,7 +268,14 @@ def save_evidence(root: Path, stamp: str, raw: str) -> dict:
     incoming = parse_reserves(root, stamp, document.pop("reserves", []), set(stories))
     with assignment_lock(root, stamp):
         path = _evidence_path(root, stamp)
-        state = _recovery_state(_read_evidence_document(root, stamp)) if path.is_file() else _recovery_state({})
+        previous = _read_evidence_document(root, stamp) if path.is_file() else {}
+        state = _recovery_state(previous)
+        prior_stories = {s["id"]: s for s in previous.get("stories", [])}
+        import source_archive
+        new_assignments = [s for sid, s in stories.items() if prior_stories.get(sid) != s]
+        new_assignments.extend(r["story"] for sid, r in incoming.items()
+                               if state["reserves"].get(sid, {}).get("story") != r["story"])
+        source_archive.require_collected_sources(root, stamp, new_assignments)
         if state["open_slots"]:
             raise ValueError("本期仍有待接替版位；请提交 reserve 备选，不得通过 select 恢复撤稿")
         blocked = (stories.keys() | incoming.keys()) & (state["withdrawn"].keys() | state["declined_reserves"].keys())

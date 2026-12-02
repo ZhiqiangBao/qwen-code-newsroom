@@ -122,6 +122,39 @@ def _valid_snapshot(root: Path, row: dict) -> bool:
             and hashlib.sha256(body.read_bytes()).hexdigest() == snapshot.get("body_sha256"))
 
 
+def available_originals(root: Path, stamp: str) -> dict:
+    """Return intact archived originals keyed by canonical URL, without network access."""
+    result = {}
+    for row in read(Path(root), stamp)["materials"]:
+        try:
+            if _valid_snapshot(Path(root), row):
+                key = catalog.canonical_url(row.get("url") or "")
+                if key:
+                    result[key] = {"body_path": row["snapshot"]["body_path"],
+                                   "raw_path": row["snapshot"]["raw_path"], "row": row}
+        except (OSError, ValueError, KeyError):
+            continue
+    return result
+
+
+def require_collected_sources(root: Path, stamp: str, stories) -> None:
+    """Commission new assignments only from material already available to the desk."""
+    rows = list(stories)
+    if not rows:
+        return
+    originals = available_originals(root, stamp)
+    missing = {}
+    for story in rows:
+        used = {ref["source"] for fact in story["facts"] for ref in fact["refs"]}
+        urls = [src["url"] for src in story["sources"] if src["id"] in used
+                and catalog.canonical_url(src["url"]) not in originals]
+        if urls:
+            missing[story["id"]] = urls
+    if missing:
+        raise ValueError("本次约稿所用原文不在采集库，按稿号从 feed 的现有全文换题后提交：" +
+                         json.dumps(missing, ensure_ascii=False))
+
+
 def evidence_report(root: Path, stamp: str, *, document: dict | None = None) -> dict:
     """Read-only source coverage; cache integrity is not editorial sign-off."""
     import re

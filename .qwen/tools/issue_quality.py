@@ -57,8 +57,12 @@ class _IssueReader(HTMLParser):
                     self.errors.append(f"稿件嵌套：{sid}")
                 self.story = {"id": sid, "paragraphs": [], "started": False, "flow": next((entry[1] for entry in reversed(self.stack) if "flow" in entry[1]), set())}
                 self.page["stories"].append(self.story)
+            if tag == "figure" and self.story is None:
+                self.errors.append("图片不在稿件内，无法确定归属")
             if self.story is not None:
                 if tag == "figure":
+                    if self.figure is not None:
+                        self.errors.append("图位嵌套，图片与图注归属不明")
                     self.figure = {"images": [], "caption": "", "wide": "wide" in classes,
                                    "id": attrs.get("data-figure-id") or "", "kind": attrs.get("data-image-kind") or "",
                                    "origin": attrs.get("data-image-origin") or "", "source": attrs.get("data-image-source") or "", "story_id": self.story["id"], "links": []}
@@ -69,7 +73,12 @@ class _IssueReader(HTMLParser):
                         self.page["figures"].append({"images": [{"alt": attrs.get("alt") or "", "src": attrs.get("src") or ""}], "caption": "", "wide": "wide" in classes, "id": "", "kind": "", "origin": "", "source": "", "links": []})
                     else:
                         self.figure["images"].append({"alt": attrs.get("alt") or "", "src": attrs.get("src") or ""})
+                if tag == "figcaption" and self.figure is None:
+                    self.errors.append("图注不在图位内，图片与图注归属不明")
                 if tag == "figcaption" and self.figure is not None:
+                    if self.figure.get("caption_seen"):
+                        self.errors.append("同一图位含多个图注")
+                    self.figure["caption_seen"] = True
                     self.caption = []
                 if tag == "a" and self.caption is not None and self.figure is not None:
                     self.figure["links"].append(attrs.get("href") or "")
@@ -253,3 +262,56 @@ def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
     if not 2 <= figures <= 5:
         errors.append(f"全刊须有 2–5 张文章配图，实际 {figures} 张")
     return {"ok": not errors, "errors": errors, "pages": pages, "figures": figures, "body_chars": total, "heavy": heavy}
+
+
+def check_figure_bindings(quality: dict, lineup: dict, asset_bytes, layout_bytes) -> None:
+    """Compare the composed figures to the editor's declared placements and assets.
+
+    This detects structural mismatches; the relationship between image and text
+    still requires an independent visual review.
+    """
+    expected = {}
+    for fig in lineup.get("figures") or []:
+        fid = str(fig.get("id") or "").strip()
+        if not fid or fid in expected:
+            raise ValueError("版式图片 ID 缺失或重复")
+        expected[fid] = fig
+    actual = {}
+    for page in quality["pages"]:
+        for fig in page["figures"]:
+            fid = fig["id"].strip()
+            if not fid or fid in actual:
+                raise ValueError(f"成报图片 ID 缺失或重复：{fid}")
+            actual[fid] = (page["id"], fig)
+    if actual.keys() != expected.keys():
+        missing = sorted(expected.keys() - actual.keys())
+        extra = sorted(actual.keys() - expected.keys())
+        raise ValueError(f"版式图位与成报不一致；缺失：{missing}；多出：{extra}")
+    normalize = lambda value: re.sub(r"\s+", " ", str(value or "")).strip()
+    for fid, plan in expected.items():
+        page, fig = actual[fid]
+        if fig.get("story_id") != (plan.get("article") or plan.get("article_id")) or (plan.get("page") and page != plan["page"]):
+            raise ValueError(f"图位 {fid} 的稿件或版面与版式绑定不一致")
+        if len(fig["images"]) != 1:
+            raise ValueError(f"图位 {fid} 缺少唯一图片")
+        img = fig["images"][0]
+        caption = normalize(plan.get("cap"))
+        if plan.get("source_url"):
+            caption = normalize(caption + " 图片来源")
+        if normalize(fig.get("caption")) != caption or normalize(img.get("alt")) != normalize(plan.get("alt")):
+            raise ValueError(f"图位 {fid} 的图注或替代文字与版式不一致")
+        if fig.get("kind") != (plan.get("kind") or "") or fig.get("origin") != (plan.get("origin") or "") or fig.get("source") != (plan.get("source_url") or ""):
+            raise ValueError(f"图位 {fid} 的来源或类型与版式不一致")
+        src = str(plan.get("src") or "").strip().replace("\\", "/")
+        if not src or asset_bytes(img["src"]) != layout_bytes(src):
+            raise ValueError(f"图位 {fid} 的图片内容与版式绑定不一致")
+
+
+def check_image_content(image, fid: str) -> None:
+    """Reject unmistakable technical placeholders, leaving semantics to reviewers."""
+    from PIL import ImageStat
+    if image.width < 64 or image.height < 64:
+        raise ValueError(f"图位 {fid} 图片尺寸过小（{image.width}×{image.height}）")
+    sample = image.convert("RGB").resize((64, 64))
+    if max(ImageStat.Stat(sample).stddev) < 1:
+        raise ValueError(f"图位 {fid} 是单色或近单色占位图")

@@ -1,0 +1,4 @@
+.page[data-spacing="compact"] .flow article > p:not(.article-sources) {
+  line-height: 1.45;
+  letter-spacing: -0.015em;
+}

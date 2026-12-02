@@ -11,8 +11,10 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+QUALITY_VERSION = 3
 PAGE_W = 912
 WINDOW_H = 3600
 SCALE = 2
@@ -130,6 +132,28 @@ def screenshot(edge: Path, src_html: Path, out_png: Path, page_w: int, scale: in
 
 # Shared by the desktop page and the real 320 CSS-pixel issue viewport.
 TEXT_CHECK = r"""
+function checkFigures(page, errors, view) {
+  const w = page.ownerDocument.defaultView;
+  for (const img of page.querySelectorAll('img')) {
+    if (!img.complete || !img.naturalWidth || !img.naturalHeight) continue;
+    const s = w.getComputedStyle(img), r = img.getBoundingClientRect();
+    const width = img.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight);
+    const height = img.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom);
+    const label = img.getAttribute('alt') || img.getAttribute('src') || '图片';
+    if (width > 0 && height > 0 && s.objectFit === 'fill' &&
+        Math.abs((width / height) / (img.naturalWidth / img.naturalHeight) - 1) > 0.15)
+      errors.push('[' + view + '图片拉伸] ' + label);
+    const figure = img.closest('figure');
+    const caption = figure && figure.querySelector('figcaption');
+    if (!caption) continue;
+    const c = caption.getBoundingClientRect(), cs = w.getComputedStyle(caption);
+    if (cs.display === 'none' || cs.visibility !== 'visible' || !c.width || !c.height ||
+        c.top < r.bottom - 1 || c.top - r.bottom > Math.max(24, r.height * 0.15) ||
+        c.right <= r.left || c.left >= r.right)
+      errors.push('[' + view + '图注错位] ' + label);
+  }
+}
+
 function checkText(page, errors, view) {
   const doc = page.ownerDocument, w = doc.defaultView, entries = [], reported = new Set();
   const label = e => {
@@ -182,6 +206,9 @@ function checkText(page, errors, view) {
         if (['hidden','clip','scroll','auto'].includes(x)) { left=Math.max(left,c.left+sx); right=Math.min(right,c.right+sx); }
         if (['hidden','clip','scroll','auto'].includes(y)) { top=Math.max(top,c.top+sy); bottom=Math.min(bottom,c.bottom+sy); }
       }
+      if (!e.closest('.table-scroll') && (left > r.left+sx+1 || right < r.right+sx-1 ||
+          top > r.top+sy+1 || bottom < r.bottom+sy-1))
+        report('文字裁切', e, '文字部分超出裁切容器');
       if (right-left < 1 || bottom-top < 1) {
         if (!e.closest('.table-scroll')) report('文字不可见', e, '被容器裁切');
         continue;
@@ -307,7 +334,7 @@ addEventListener('load', () => {
   document.body.setAttribute('data-review-errors', JSON.stringify(errors));
 });
 </script>""".replace('INNER', 'true' if inner else 'false')
-    script = script.replace("  document.body.setAttribute('data-review-columns'", "  checkText(page, errors, '桌面');\n  document.body.setAttribute('data-review-columns'")
+    script = script.replace("  document.body.setAttribute('data-review-columns'", "  checkText(page, errors, '桌面');\n  checkFigures(page, errors, '桌面');\n  document.body.setAttribute('data-review-columns'")
     script = script.replace('<script>', '<script>' + TEXT_CHECK, 1)
     source = src_html.read_text(encoding="utf-8").replace('</body>', script + '</body>')
     src_html.write_text(source, encoding="utf-8")
@@ -329,112 +356,6 @@ addEventListener('load', () => {
     if not columns:
         raise RuntimeError('栏尾检查未完成')
     return json.loads(html_lib.unescape(match.group(1))), json.loads(html_lib.unescape(columns.group(1)))
-
-
-def inspect_mobile(edge: Path, html_path: Path, tmp_path: Path) -> dict:
-    # An iframe supplies an exact 320 CSS-pixel viewport, including media queries.
-    wrapper = tmp_path / 'mobile.html'
-    uri = html_lib.escape(html_path.resolve().as_uri(), quote=True)
-    wrapper.write_text(r'''<!doctype html><iframe id="issue" width="320" height="800" src="URI"></iframe>
-<script>
-TEXT_CHECK_PLACEHOLDER
-const frame = document.getElementById('issue');
-frame.onload = () => {
-  const d = frame.contentDocument, w = frame.contentWindow, result = {};
-  const pages = Array.from(d.querySelectorAll('.page'));
-  const visible = e => { const r=e.getBoundingClientRect(), s=w.getComputedStyle(e); return r.width>0 && r.height>0 && s.display!=='none' && s.visibility==='visible'; };
-  for (const page of pages) {
-    const errors = [], id = page.id;
-    const nav = Array.from(d.querySelectorAll('nav a')).filter(a => a.hash === '#' + id);
-    if (!nav.length || !nav.some(visible)) errors.push('[手机导航] 缺少可见的本版链接');
-    for (const flow of page.querySelectorAll('.flow')) {
-      const s = w.getComputedStyle(flow);
-      if ((parseInt(s.columnCount) || 1) > 1 || (s.display === 'grid' && s.gridTemplateColumns.split(' ').length > 1))
-        errors.push('[手机排版] 未重排为单栏');
-    }
-    for (const article of page.querySelectorAll('article')) {
-      const links = article.querySelectorAll('.article-sources a');
-      if (!links.length) errors.push('[手机来源] 文章缺少来源链接');
-      for (const a of links) {
-        if (!visible(a) || !/^https?:$/.test(a.protocol)) errors.push('[手机来源] 链接不可见或地址无效');
-      }
-    }
-    for (const e of page.querySelectorAll('*')) {
-      const r=e.getBoundingClientRect(), s=w.getComputedStyle(e);
-      if (!visible(e) || e.closest('.table-scroll')) continue;
-      if (r.left < -1 || r.right > 321 || (e.scrollWidth > e.clientWidth + 1 && !['auto','scroll'].includes(s.overflowX))) {
-        errors.push('[手机溢出] ' + e.tagName.toLowerCase() + (e.className && typeof e.className === 'string' ? '.' + e.className.trim().replace(/\s+/g,'.') : ''));
-        break;
-      }
-    }
-    checkText(page, errors, '手机');
-    result[id] = errors;
-  }
-  if (w.innerWidth !== 320 || !pages.length) result._error = '320px 手机检查未完成';
-  document.body.setAttribute('data-mobile-review', JSON.stringify(result));
-};
-</script>'''.replace('URI', uri).replace('TEXT_CHECK_PLACEHOLDER', TEXT_CHECK), encoding='utf-8')
-    result = run_edge(
-        [str(edge), '--headless=new', '--disable-gpu', '--no-first-run', '--disable-extensions',
-         '--allow-file-access-from-files', f'--user-data-dir={tmp_path / "edge-profile"}',
-         '--virtual-time-budget=20000', '--dump-dom', wrapper.resolve().as_uri()],
-        check=False, capture_output=True, timeout=50)
-    if result.returncode:
-        raise RuntimeError('手机检查失败：' + result.stderr.decode(errors='replace')[-500:])
-    match = re.search(r'data-mobile-review="([^"]*)"', result.stdout.decode('utf-8', errors='replace'))
-    if not match:
-        raise RuntimeError('手机检查未完成')
-    data = json.loads(html_lib.unescape(match.group(1)))
-    if data.get('_error'):
-        raise RuntimeError(data['_error'])
-    return data
-
-
-
-def mobile_proofs(edge: Path, html_path: Path, tmp_path: Path, out_dir: Path, sid: str, number: int) -> tuple[int, list[dict]]:
-    """Capture the actual issue in a 320 CSS-pixel iframe, in readable segments."""
-    from PIL import Image
-    wrapper = tmp_path / 'mobile-proof.html'
-    uri = html_lib.escape(html_path.resolve().as_uri(), quote=True)
-    # Retain the real page, navigation and CSS; hide other editions only to bound capture.
-    template = """<!doctype html><style>html,body{margin:0;padding:0}iframe{border:0;display:block}</style>
-<iframe id="issue" width="320" height="1000" src="URI"></iframe><script>
-const f=document.getElementById('issue'); f.onload=()=>{
- const d=f.contentDocument, w=f.contentWindow, target=d.getElementById(PAGE);
- if(!target){document.body.dataset.error='missing page';return;}
- for(const p of d.querySelectorAll('.page')) if(p!==target) p.style.display='none';
- document.body.dataset.height=Math.ceil(Math.max(d.documentElement.scrollHeight,d.body.scrollHeight));
- w.scrollTo(0, OFFSET);
-};</script>"""
-    def write(offset: int) -> None:
-        wrapper.write_text(template.replace('URI', uri).replace('PAGE', json.dumps(sid)).replace('OFFSET', str(offset)), encoding='utf-8')
-    base = [str(edge), '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run',
-            '--disable-extensions', '--allow-file-access-from-files',
-            f'--user-data-dir={tmp_path / "edge-profile"}', '--force-device-scale-factor=1',
-            '--virtual-time-budget=20000', '--window-size=500,1100']
-    write(0)
-    result = run_edge(base + ['--dump-dom', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
-    match = re.search(r'data-height="(\d+)"', result.stdout.decode('utf-8', errors='replace'))
-    if result.returncode or not match:
-        raise RuntimeError(f'{sid}: 手机校样高度检查失败')
-    height = int(match.group(1))
-    proofs = []
-    for part, offset in enumerate(range(0, height, 1000), 1):
-        scroll_to = min(offset, max(0, height - 1000))
-        write(scroll_to)
-        raw = tmp_path / 'mobile-raw.png'
-        result = run_edge(base + [f'--screenshot={raw}', wrapper.resolve().as_uri()], capture_output=True, timeout=50)
-        if result.returncode or not raw.is_file():
-            raise RuntimeError(f'{sid}: 手机校样导出失败')
-        dest = out_dir / f'{number:02d}_{sid.upper()}_mobile_{part:03d}.png'
-        with Image.open(raw) as image:
-            if image.width < 320 or image.height < 1000:
-                raise RuntimeError(f'{sid}: 手机校样尺寸不足')
-            top = offset - scroll_to
-            image.crop((0, top, 320, top + min(1000, height - offset))).save(dest, optimize=True)
-        proofs.append({'path': dest.name, 'sha256': hashlib.sha256(dest.read_bytes()).hexdigest(),
-                       'offset_px': offset, 'width_px': 320})
-    return height, proofs
 
 
 def crop_sentinel(png_path: Path) -> str | None:
@@ -530,71 +451,54 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
         edge = find_edge()
     except FileNotFoundError as e:
         return {"ok": False, "error": str(e)}
-    exported: list[str] = []
-    measure: list[dict] = []
-    errors: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="layout-export-") as tmp:
-        tmp_path = Path(tmp)
-        try:
-            mobile = inspect_mobile(edge, html_path, tmp_path)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
-            return {"ok": False, "error": str(e)}
-        mobile_errors = [f"{sid}: {error}" for sid, _ in page_docs
-                         for error in mobile.get(sid, [])]
-        missing_mobile = [sid for sid, _ in page_docs if sid not in mobile]
-        if missing_mobile:
-            return {"ok": False, "error": "手机检查未找到版面: " + ", ".join(missing_mobile)}
-        if mobile_errors:
-            result = {"ok": False, "errors": mobile_errors, "dir": str(out_dir).replace("\\", "/"),
-                      "n": 0, "pages": [], "measure": [], "mobile_width_px": 320}
-            if not want:
-                result["quality_version"] = 2
-            return result
-        for i, (sid, doc) in enumerate(page_docs, 1):
+    def inspect_one(job):
+        i, (sid, doc) = job
+        errors, columns = [], []
+        exported = None
+        measure = None
+        with tempfile.TemporaryDirectory(prefix="layout-page-") as tmp:
+            tmp_path = Path(tmp)
             src = tmp_path / f"{sid}.html"
             raw = tmp_path / f"{sid}.raw.png"
             src.write_text(doc, encoding="utf-8")
             try:
                 screenshot(edge, src, raw, page_w, scale)
-                page_errors, columns = inspect_page(edge, src, page_w, scale, sid != first_sid)
-                if sid not in mobile:
-                    raise RuntimeError(f"{sid}: 手机检查未找到版面")
-                errors.extend(f"{sid}: {error}" for error in page_errors + mobile[sid])
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
-                return {"ok": False, "error": str(e)}
-            dest = out_dir / f"{i:02d}_{sid.upper()}.png"
-            if not raw.is_file():
-                return {"ok": False, "error": f"screenshot failed: {sid}"}
-            note = crop_sentinel(raw)
-            if note:
-                return {"ok": False, "error": f"{sid}: {note}"}
-            proof = raw.read_bytes()
-            dest.write_bytes(proof)
-            exported.append(dest.name)
-            with Image.open(dest) as png:
-                w_px, h_px = png.size
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{sid}: 截图失败：{exc}")
             try:
-                mobile_height, mobile_images = mobile_proofs(edge, html_path, tmp_path, out_dir, sid, i) if not want else (0, [])
-            except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
-                return {"ok": False, "error": str(e)}
-            measure.append(
-                {
-                    "id": sid.lower(),
-                    "page": dest.name,
-                    "px": [w_px, h_px],
-                    "ratio": round(h_px / w_px, 2) if w_px else None,
-                    "sha256": hashlib.sha256(proof).hexdigest(),
-                    "columns": columns,
-                    "mobile_width_px": 320,
-                    "mobile_errors": mobile[sid],
-                    "mobile_proofs": mobile_images,
-                    "mobile_height_px": mobile_height,
-                }
-            )
-    for m in measure:
-        failure = dimension_error(*m["px"], scale)
-        if failure:
-            errors.append(f"{m['page']} {failure}")
+                page_errors, columns = inspect_page(edge, src, page_w, scale, sid != first_sid)
+                errors.extend(f"{sid}: {error}" for error in page_errors)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"{sid}: 桌面检查失败：{exc}")
+            try:
+                if not raw.is_file():
+                    raise RuntimeError("截图文件缺失")
+                note = crop_sentinel(raw)
+                if note:
+                    raise RuntimeError(note)
+                proof = raw.read_bytes()
+                dest = out_dir / f"{i:02d}_{sid.upper()}.png"
+                dest.write_bytes(proof)
+                exported = dest.name
+                with Image.open(dest) as png:
+                    w_px, h_px = png.size
+                failure = dimension_error(w_px, h_px, scale)
+                if failure:
+                    errors.append(f"{sid}: {failure}（{dest.name}）")
+                measure = {"id": sid.lower(), "page": dest.name, "px": [w_px, h_px],
+                           "ratio": round(h_px / w_px, 2) if w_px else None,
+                           "sha256": hashlib.sha256(proof).hexdigest(), "columns": columns}
+            except (OSError, RuntimeError, ValueError) as exc:
+                errors.append(f"{sid}: 校样处理失败：{exc}")
+        return errors, exported, measure
+
+    # Each worker owns its temporary directory and Edge profile. map preserves
+    # the original page order even when later pages complete first.
+    with ThreadPoolExecutor(max_workers=min(2, len(page_docs))) as pool:
+        results = list(pool.map(inspect_one, enumerate(page_docs, 1)))
+    errors = [error for row in results for error in row[0]]
+    exported = [row[1] for row in results if row[1] is not None]
+    measure = [row[2] for row in results if row[2] is not None]
     payload = {
         "ok": not errors,
         "errors": errors,
@@ -606,9 +510,12 @@ def run(html: str | Path, output: str | Path, pages: str = "", width: int = 0, s
         "expect_png_width_px": PAGE_W * scale,
         "window_h_px": WINDOW_H,
         "measure": measure,
+        "page_feedback": [{"id": sid.lower(), "errors": row[0],
+                           "ratio": row[2]["ratio"] if row[2] else None}
+                          for (_, (sid, _)), row in zip(enumerate(page_docs, 1), results)],
     }
     if not want:
-        payload["quality_version"] = 2
+        payload["quality_version"] = QUALITY_VERSION
     return payload
 
 

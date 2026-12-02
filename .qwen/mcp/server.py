@@ -189,7 +189,7 @@ def ingest(
 
 
 @mcp.tool(
-    description="Save 版式, 校对, 版面 or a receipt. For 核稿/核图 use current complete review.receipt_details with each actual ID, status, distinct observations and checked source/draft or rights/image references. 终审 requires both passing receipts and object-specific desktop, 320px and image observations from inspected proofs. Fields and retry actions are in rules/acceptance.md.",
+    description="Save 版式, 校对, 版面 or a receipt. 稿件预审 saves an individual draft review tied to draft and evidence hashes; 核稿 operation=project_preflight reuses unchanged reviewed drafts after complete issue review. For 核稿/核图 use current complete review.receipt_details with each actual ID, status, distinct observations and checked source/draft or rights/image references. 终审 requires both passing receipts and object-specific full-page desktop and image observations from inspected proofs. Fields and retry actions are in rules/acceptance.md.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -354,7 +354,7 @@ def review(date: str, pages: str = "") -> str:
 
 
 @mcp.tool(
-    description="Read current evidence locators, hashes and anchors after complete issue review, without rendering again. group=stories|figures|pages. Optionally request a single id. Open the originals and proofs to inspect them.",
+    description="Read current evidence locators, hashes and anchors after complete issue review, without rendering again. group=drafts reads per-story preflight before layout; group=stories|figures|pages reads the reviewed candidate. Optionally request a single id. Open the originals and proofs to inspect them.",
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

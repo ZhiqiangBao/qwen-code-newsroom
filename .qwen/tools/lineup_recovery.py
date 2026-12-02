@@ -545,6 +545,9 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
         if retired:
             raise ValueError(f"备选 {sid} 与已撤稿 {retired} 为同一事件及证据，不得换 ID 重新入选")
         previous_record = state["reserves"].get(sid)
+        if previous_record is None or previous_record["story"] != record["story"]:
+            import source_archive
+            source_archive.require_collected_sources(root, stamp, [record["story"]])
         if previous_record is not None and previous_record != record:
             previous = previous_record
             changed_fields = {k for k in previous["story"].keys() | record["story"].keys()

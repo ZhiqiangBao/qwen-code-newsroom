@@ -724,51 +724,72 @@ def _material_text(raw: str) -> str:
 
 
 def collect_materials(feeds: dict, previous: list, observed_date: str, allow_fetch: bool = True,
-                      per_line: int = 5, on_page=None, snapshot_valid=None) -> list:
+                      per_line: int = 5, on_page=None, snapshot_valid=None, on_failure=None) -> list:
     """Accumulate dated excerpts; optionally retain the same fetched page bytes."""
     out = list(previous)
     positions = {canonical_url(row.get("url") or ""): i for i, row in enumerate(out) if isinstance(row, dict)}
+    pending, seen = [], set()
     for line in LINES:
         requested = 0
-        for row in feeds.get(line, []):
+        # Match the existing lead priority: laboratory hits first, then rank.
+        ranked = sorted(feeds.get(line, []), key=lambda row: (0 if row.get("labs") else 1, row.get("rank") or 99))
+        for row in ranked:
             url = canonical_url(row.get("url") or "")
-            if not url or not row.get("date") or row.get("role") != "article":
+            if not url or not row.get("date") or row.get("role") != "article" or url in seen:
                 continue
+            seen.add(url)
             pos = positions.get(url)
             old = out[pos] if pos is not None else None
-            if (old and old.get("snapshot") and
-                    (snapshot_valid is None or snapshot_valid(old))):
+            if old and old.get("snapshot"):
+                try:
+                    if snapshot_valid is not None and snapshot_valid(old):
+                        continue
+                except (OSError, ValueError):
+                    pass
+            fetch = bool(allow_fetch and requested < per_line)
+            requested += int(fetch)
+            pending.append((line, row, url, pos, old, fetch))
+
+    def fetch_page(job):
+        _, _, url, _, _, fetch = job
+        if not fetch:
+            return None, "本次采集额度已用完或采集窗口已结束"
+        try:
+            code, raw, ctype = get_public(url, timeout=8)
+            info = last_request()
+            final_url = info.get("final_url") or url
+            if code != 200:
+                return None, ("HTTP " + str(code)) if code else str(info.get("detail") or info.get("error") or "来源请求失败")[:160]
+            if not raw or not any(kind in ctype.lower() for kind in ("html", "text", "xml")):
+                return None, "来源返回空内容或不支持的类型"
+            if not _material_text(decode(raw, ctype)):
+                return None, "原件正文不足或不可解析"
+            return (raw, ctype, final_url), ""
+        except (OSError, ValueError, TypeError) as exc:
+            return None, str(exc)[:160] or "来源请求失败"
+
+    # Network is bounded per request and across the entire batch. Save serially,
+    # so disk limits and the archive index remain consistent.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fetched = list(pool.map(fetch_page, pending))
+    for (line, row, url, pos, old, _), (response, reason) in zip(pending, fetched):
+        if response and on_page is not None:
+            raw, ctype, final_url = response
+            try:
+                captured = on_page(line, row, url, raw, ctype, final_url)
+            except (OSError, ValueError) as exc:
+                captured, reason = None, str(exc)[:160]
+            if captured and captured.get("ok"):
+                if pos is None:
+                    positions[url] = len(out)
+                    out.append(captured)
+                else:
+                    out[pos] = {**old, **captured}
                 continue
-            text = _material_text(row.get("excerpt") or (old or {}).get("excerpt") or "")
-            origin = (old or {}).get("excerpt_origin") or "rss"
-            # Fetch even when an RSS excerpt exists: only actual response bytes are an original.
-            if allow_fetch and requested < per_line:
-                requested += 1
-                code, raw, ctype = get_public(url, timeout=8)
-                final_url = last_request().get("final_url") or url
-                if code == 200 and raw and ("html" in ctype.lower() or "text" in ctype.lower()):
-                    fetched = _material_text(decode(raw, ctype))
-                    if fetched:
-                        text, origin = fetched, "page"
-                        if on_page is not None:
-                            captured = on_page(line, row, url, raw, ctype, final_url)
-                            if captured and captured.get("ok"):
-                                if pos is None:
-                                    positions[url] = len(out)
-                                    out.append(captured)
-                                else:
-                                    out[pos] = {**old, **captured}
-                                continue
-            if not text:
-                continue
-            candidate = {"line": line, "title": row.get("title"), "source": row.get("source"),
-                         "url": url, "published_date": row.get("date"), "fetched_date": observed_date,
-                         "excerpt": text, "excerpt_origin": origin}
-            if pos is None:
-                positions[url] = len(out)
-                out.append(candidate)
-            elif not old.get("excerpt"):
-                out[pos] = {**old, **candidate}
+            reason = reason or (captured.get("error") if isinstance(captured, dict) else "") or "原件保存失败"
+        if on_failure is not None and reason:
+            on_failure(url, reason)
+
     return out
 
 

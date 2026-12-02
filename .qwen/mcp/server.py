@@ -110,7 +110,10 @@ def feed(line: str = "", date: str = "", url: str = "") -> str:
     if url:
         if not date:
             return _json({"ok": False, "error": "存原件须给出刊期日期"})
-        return _json(_run(["source", "--date", date, "--url", url], timeout=90))
+        argv = ["source", "--date", date, "--url", url]
+        if (line or "").strip():
+            argv.extend(["--line", line.strip()])
+        return _json(_run(argv, timeout=90))
     if not (line or "").strip():
         return _json({"ok": False, "error": "missing line"})
     return _json(_run(["feed", "--line", line.strip(), *_date(date)], timeout=90))

@@ -157,6 +157,79 @@ def _read_archive(dest: Path, stamp: str) -> list:
         raise ValueError(f"资料归档无法读取，已保留原文件 {path}: {exc}") from exc
 
 
+def _reserve_leads(root: Path, stamp: str, line: str, archive: list, clue: dict) -> list:
+    """Surface only saved, unoccupied source leads; every item still needs verification."""
+    import source_archive
+    try:
+        document = edition._read_evidence_document(root, stamp)
+        state = edition._recovery_state(document)
+    except ValueError:
+        return []
+    if not state["open_slots"]:
+        return []
+    occupied = list(document.get("stories", []))
+    for key in ("reserves", "withdrawn", "declined_reserves"):
+        occupied.extend(record.get("story", {}) for record in state.get(key, {}).values() if isinstance(record, dict))
+    used_urls = {catalog.canonical_url(source.get("url") or "") for story in occupied
+                 if isinstance(story, dict) for source in story.get("sources", []) if isinstance(source, dict)}
+    used_titles = {catalog.normalized_title(str(story.get("title") or ""))
+                   for story in occupied if isinstance(story, dict) and story.get("title")}
+    start, end = catalog.window(stamp)
+    candidates = []
+    for row in archive:
+        if not isinstance(row, dict):
+            continue
+        snapshot = row.get("snapshot") if isinstance(row.get("snapshot"), dict) else {}
+        candidates.append((row, source_archive._valid_snapshot(root, row), snapshot))
+    for key in ("feeds", "by_line"):
+        groups = clue.get(key) or {}
+        if isinstance(groups, dict):
+            for group, rows in groups.items():
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if isinstance(row, dict):
+                        candidates.append(({**row, "line": row.get("line") or group}, False, {}))
+    for row in clue.get("fetch_urls") or []:
+        if isinstance(row, dict):
+            candidates.append((row, False, {}))
+    found = {}
+    for row, original, snapshot in candidates:
+        url = row.get("url") or ""
+        key = catalog.canonical_url(url)
+        aliases = {key, catalog.canonical_url(snapshot.get("original_url") or ""),
+                   catalog.canonical_url(snapshot.get("final_url") or "")}
+        title = str(row.get("title") or "")
+        title_key = catalog.normalized_title(title)
+        row_line = row.get("line") or ""
+        if not key or aliases & used_urls or (title_key and title_key in used_titles) or row_line not in ("", line):
+            continue
+        published = str(row.get("published_date") or row.get("date") or "")
+        try:
+            day = date.fromisoformat(published[:10]).isoformat() if published else ""
+        except ValueError:
+            day = ""
+        if day and not start <= day < end:
+            continue
+        entry = {"title": title, "url": url, "source": row.get("source") or "", "line": row_line,
+                 "line_status": "已归线" if row_line else "未归线",
+                 "published_date": day, "date_status": "窗口内" if day else "缺日期",
+                 "original_available": original, "type": "留存原件" if original else "待核实线索",
+                 "note": "须核实事件、日期、采访线及证据；线索和热榜不等于已核事实。"}
+        if original:
+            entry["snapshot"] = snapshot
+            entry["excerpt"] = str(row.get("excerpt") or "")[:600]
+        score = (not original, not bool(row_line), not bool(day))
+        if key not in found or score < found[key][0]:
+            found[key] = (score, entry)
+    ordered = [entry for _, entry in sorted(found.values(), key=lambda pair: pair[0])]
+    originals = [entry for entry in ordered if entry["original_available"]]
+    clues = [entry for entry in ordered if not entry["original_available"]]
+    selected = originals[:6] + clues[:6]
+    selected += (originals[6:] if len(clues) < 6 else clues[6:])[:12 - len(selected)]
+    return selected
+
+
 def cmd_feed(args) -> dict:
     import source_archive
 
@@ -199,6 +272,7 @@ def cmd_feed(args) -> dict:
            "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
            "materials_total": len(archived), "materials": excerpts,
            "originals_total": sum(1 for row in archived if source_archive._valid_snapshot(root, row)),
+           "reserve_candidates": _reserve_leads(root, stamp, line, _read_archive(dest, stamp), clue),
            "catalog": f"desk/素材/{stamp}/目录-{line}.json"}
     _write(dest / f"目录-{line}.json", {**out, "items": rows[:40]})
     return out

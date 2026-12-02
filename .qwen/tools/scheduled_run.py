@@ -719,6 +719,8 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
         if stage == "reserve":
             prompt = (f"你是《星期时报》{stamp} 的备稿编辑。正式撤稿已经生效，当前待补版位：{reason}。"
                       "其他稿件正在独立处理。先看 pack 的备稿池、预排和本期各线 feed。"
+                      "从 feed 返回的备选线索和已存原件起步；待归线或缺日期的材料先查原件。"
+                      "有多个独立空位时可把不同线的材料并行交取材工位。每核实一个选题就提交，随后再接下一项。"
                       "优先用已核且成稿的同刊备选；同线缺稿时从其他适合的采访线查可承担该职能的题。"
                       "用 mcp__desk__feed(date=刊期,url=原件链接)打开并留存原件，核实窗口、出处、定位及摘录。"
                       "调用 mcp__desk__select(date,evidence)，evidence 是 {operation:'reserve',story:完整单篇证据} 的 JSON；"

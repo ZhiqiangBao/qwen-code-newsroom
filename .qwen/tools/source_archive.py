@@ -137,10 +137,41 @@ def _stored_bytes(folder: Path) -> int:
     return total
 
 
+def _enrich(row: dict, *, line: str = "", title: str = "", published_date: str = "", source: str = "") -> tuple[bool, dict]:
+    if line and line not in catalog.LINES_ALL:
+        raise ValueError(f"未知采访线：{line}")
+    changed, conflicts = False, {}
+    for key, value in (("line", line), ("title", title), ("published_date", published_date), ("source", source)):
+        if not value:
+            continue
+        current = row.get(key) or ""
+        if not current:
+            row[key] = value
+            changed = True
+        elif current != value:
+            conflicts[key] = {"existing": current, "requested": value}
+    return changed, conflicts
+
+
+def _cached(root: Path, stamp: str, requested: str, **metadata) -> dict | None:
+    folder = _folder(root, stamp)
+    with _lock(folder):
+        doc = read(root, stamp)
+        row = next((r for r in doc["materials"] if catalog.canonical_url(r.get("url") or "") == requested), None)
+        if not row or not _valid_snapshot(root, row):
+            return None
+        changed, conflicts = _enrich(row, **metadata)
+        if changed:
+            _atomic(folder / "资料.json", (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        return {"ok": True, "cached": True, **row, "metadata_conflicts": conflicts}
+
+
 def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: str, final_url: str,
                   *, line: str = "", title: str = "", published_date: str = "", source: str = "") -> dict:
     """Persist only actual HTTP bytes and their parsed text, or leave the index intact."""
     root = Path(root).resolve()
+    if line and line not in catalog.LINES_ALL:
+        raise ValueError(f"未知采访线：{line}")
     original_url, final = _url(url), _url(final_url)
     if not isinstance(raw, bytes) or not raw or len(raw) > MAX_ORIGINAL_BYTES:
         raise ValueError(f"原件为空或超过 {MAX_ORIGINAL_BYTES} 字节，未保存")
@@ -160,7 +191,10 @@ def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: st
         rows = doc["materials"]
         existing = next((row for row in rows if catalog.canonical_url(row.get("url") or "") == original_url), None)
         if existing and _valid_snapshot(root, existing):
-            return {"ok": True, "cached": True, **existing}
+            changed, conflicts = _enrich(existing, line=line, title=title, published_date=published_date, source=source)
+            if changed:
+                _atomic(folder / "资料.json", (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            return {"ok": True, "cached": True, **existing, "metadata_conflicts": conflicts}
         count = sum(1 for row in rows if isinstance(row.get("snapshot"), dict))
         if count >= MAX_ARTICLES:
             raise ValueError(f"本刊原件已达 {MAX_ARTICLES} 条上限")
@@ -187,8 +221,8 @@ def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: st
                "excerpt": body[:4000], "excerpt_origin": "page", "snapshot": snapshot}
         if existing is not None:
             for key in ("line", "title", "source", "published_date"):
-                if not row[key]:
-                    row[key] = existing.get(key) or ""
+                if existing.get(key):
+                    row[key] = existing[key]
             rows[rows.index(existing)] = {**existing, **row}
         else:
             rows.append(row)
@@ -199,9 +233,9 @@ def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: st
 def capture(root: Path, stamp: str, url: str, *, line: str = "", title: str = "", published_date: str = "", source: str = "") -> dict:
     root = Path(root).resolve()
     requested = _url(url)
-    for row in read(root, stamp)["materials"]:
-        if catalog.canonical_url(row.get("url") or "") == requested and _valid_snapshot(root, row):
-            return {"ok": True, "cached": True, **row}
+    cached = _cached(root, stamp, requested, line=line, title=title, published_date=published_date, source=source)
+    if cached:
+        return cached
     status, raw, ctype = net.get_public(url, timeout=8)
     if status != 200:
         info = net.last_request()

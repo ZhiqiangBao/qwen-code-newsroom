@@ -186,10 +186,14 @@ def _atomic_write(path: Path, data: bytes) -> None:
             os.unlink(temp)
 
 
-def _editor_files(root: Path, stamp: str) -> list[Path]:
+def _editor_files(root: Path, stamp: str, *, selected_only: bool = False) -> list[Path]:
     layout = root / 'desk' / '版式'
     drafts = root / 'desk' / '稿件' / stamp
-    return [layout / f'{stamp}.json', layout / f'{stamp}.css', *sorted(drafts.rglob('*.md'))]
+    if selected_only:
+        files = [drafts / (sid + '.md') for sid in sorted(edition.load_evidence(root, stamp))]
+    else:
+        files = sorted(drafts.rglob('*.md'))
+    return [layout / f'{stamp}.json', layout / f'{stamp}.css', *files]
 
 
 def _editor_hashes(root: Path, paths: list[Path]) -> dict[str, str]:
@@ -200,6 +204,7 @@ def prepare(root: Path, stamp: str) -> dict:
     root = Path(root).resolve()
     try:
         stamp = _day(stamp)
+        edition.require_current_layout(root, stamp)
         source = root / f'{stamp}.html'
         html = source.read_text(encoding='utf-8')
         evidence = edition.issue_digest(root, stamp)
@@ -221,7 +226,8 @@ def prepare(root: Path, stamp: str) -> dict:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
             manifest = {'date': stamp, 'evidence': evidence, 'fingerprint': fingerprint,
-                        'editor_inputs': _editor_hashes(root, _editor_files(root, stamp)),
+                        'editor_scope': 'selected',
+                        'editor_inputs': _editor_hashes(root, _editor_files(root, stamp, selected_only=True)),
                         'files': {name: _hash(data) for name, data in sorted(files.items())}}
             (stage / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
             if backup.exists():
@@ -321,6 +327,7 @@ def _validate_final_record(record: dict, fingerprint: str, page_ids: list[str], 
 
 
 def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False, legacy: bool = False) -> tuple[str, dict[str, bytes], list[str], set[str]]:
+    edition.require_current_layout(root, stamp)
     folder = root / 'desk' / '版面' / stamp / '候选'
     if not folder.resolve().is_relative_to(root):
         raise ValueError('candidate directory escapes project root')
@@ -345,7 +352,7 @@ def _reviewed_candidate(root: Path, stamp: str, *, check_inputs: bool = False, l
     if fingerprint != manifest.get('fingerprint'):
         raise ValueError('candidate fingerprint does not match manifest')
     if check_inputs:
-        paths = _editor_files(root, stamp)
+        paths = _editor_files(root, stamp, selected_only=manifest.get('editor_scope') == 'selected')
         if 'editor_inputs' in manifest:
             if manifest['editor_inputs'] != _editor_hashes(root, paths):
                 raise ValueError('稿件或版式已修改，需要重新拼版')

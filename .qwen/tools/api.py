@@ -7,6 +7,7 @@ Later endpoints are already-running APIs (ollama, cloud, another llama).
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -307,19 +308,40 @@ def prepare(ep: dict, start: bool = True) -> dict:
     return hit
 
 
-def complete(messages: list[dict], start: bool = True, role: str = "ordinary") -> dict:
-    """Write via the first working /v1 endpoint. llama.cpp first, then backups."""
-    cfg = load()
-    tried = []
+def _route_key(ep: dict) -> str:
+    identity = json.dumps([ep.get("id") or "", ep.get("base_url") or "", ep.get("model") or "local"],
+                          ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def eligible_routes(role: str) -> list[str]:
     available = endpoints()
-    # Explicit analysis endpoints are preferred only for analysis; normal work
-    # uses the local/default route and never requires a remote service.
     if role == "analysis":
         preferred = [ep for ep in available if "analysis" in (ep.get("roles") or [])]
         available = preferred + [ep for ep in available if ep not in preferred
                                  and (not ep.get("roles") or "ordinary" in ep["roles"])]
     else:
         available = [ep for ep in available if not ep.get("roles") or "ordinary" in ep.get("roles", [])]
+    return list(dict.fromkeys(_route_key(ep) for ep in available
+                              if (ep.get("base_url") or "").strip() or _has_launch(ep)))
+
+
+def route_for_tag(role: str, tag: str) -> str:
+    allowed = set(eligible_routes(role))
+    for ep in endpoints():
+        if str(ep.get("id") or ep.get("base_url") or "?") == tag and _route_key(ep) in allowed:
+            return _route_key(ep)
+    return ""
+
+
+def complete(messages: list[dict], start: bool = True, role: str = "ordinary",
+             exclude_routes: set[str] | None = None) -> dict:
+    """Write via the first working eligible /v1 endpoint, with optional reassignment."""
+    cfg = load()
+    tried = []
+    allowed = [key for key in eligible_routes(role) if key not in (exclude_routes or set())]
+    by_key = {_route_key(ep): ep for ep in endpoints()}
+    available = [by_key[key] for key in allowed if key in by_key]
     for ep in available:
         if not (ep.get("base_url") or "").strip() and not _has_launch(ep):
             continue
@@ -332,6 +354,7 @@ def complete(messages: list[dict], start: bool = True, role: str = "ordinary") -
         result = _chat(live, messages, cfg)
         if result.get("ok"):
             result["via"] = tag
+            result["route_key"] = _route_key(ep)
             result["port"] = ready.get("port")
             return result
         tried.append({"id": tag, "stage": "chat", "error": result.get("error"), "v1": result.get("v1")})

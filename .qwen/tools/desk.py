@@ -496,7 +496,9 @@ def _page_ids(page: dict) -> list[str]:
 
 def _save_layout(root: Path, stamp: str, raw: str) -> dict:
     import copywrite
+    import publish
 
+    edition.require_closed(root, stamp)
     data = json.loads(raw)
     if not isinstance(data, dict) or set(data) - {"pages", "figures", "title_suffix"}:
         raise ValueError("版式只接收 pages、figures 与 title_suffix")
@@ -505,6 +507,7 @@ def _save_layout(root: Path, stamp: str, raw: str) -> dict:
     if not isinstance(pages, list) or not pages or not isinstance(figures, list):
         raise ValueError("版式须包含 pages 数组及可选的 figures 数组")
     stories = edition.load_evidence(root, stamp)
+    digest = edition.story_digest(stories)
     packed = copywrite.pack(root, stamp)
     quality = packed["quality"]
     if not quality["ok"]:
@@ -563,7 +566,13 @@ def _save_layout(root: Path, stamp: str, raw: str) -> dict:
                      for sid, item in drafts.items()]
     path = root / "desk" / "版式" / f"{stamp}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write(path, data)
+    with edition.assignment_lock(root, stamp):
+        edition.require_closed(root, stamp)
+        if edition.issue_digest(root, stamp) != digest:
+            raise ValueError("排版期间在选稿已变化，按新的 pack 重排")
+        data["assignment_digest"] = digest
+        publish._atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+    (path.parent / f"{stamp}.预排.json").unlink(missing_ok=True)
     return {"ok": True, "path": path.relative_to(root).as_posix(), "n_pages": len(pages),
             "n_slots": len(placements), "ids": list(placements)}
 
@@ -639,25 +648,39 @@ def cmd_put(args) -> dict:
 
 def cmd_copy(args) -> dict:
     import copywrite
+    import lineup_recovery
 
-    if args.lineup:
-        return copywrite.copy_lineup(
-            Path(args.root),
-            _stamp(args.date),
+    root, stamp = Path(args.root), _stamp(args.date)
+    if args.lineup or getattr(args, "materials", False):
+        result = copywrite.copy_materials(root, stamp,
             ids=getattr(args, "ids", "") or "",
             force=bool(getattr(args, "force", False)),
         )
-    if getattr(args, "materials", False):
-        return copywrite.copy_materials(
-            Path(args.root),
-            _stamp(args.date),
-            ids=getattr(args, "ids", "") or "",
-            force=bool(getattr(args, "force", False)),
-        )
+        changes = [lineup_recovery.withdraw(root, stamp, row["id"], row["reason"])
+                   for row in result.get("replacement_requests", [])]
+        result["recovery"] = lineup_recovery.status(root, stamp)
+        if result["recovery"].get("open_slots"):
+            result["recovery"] = lineup_recovery.reconcile(root, stamp)
+        if changes:
+            result["substitutions"] = changes
+        lineup_changed = bool(changes or result["recovery"].get("changed"))
+        if lineup_changed:
+            result["quality"] = copywrite.pack(root, stamp)["quality"]
+            result["plan"] = copywrite._plan_quality(edition.load_evidence(root, stamp))
+            result["pending_ids"] = result["quality"]["pending_ids"]
+            result["total_chars"] = result["quality"]["body_chars"]
+        if result["recovery"].get("open_slots"):
+            result["ok"] = False
+            result["action"] = "原约稿已撤。继续其他稿件，备稿工位按开放版位另交已核选题。"
+        elif lineup_changed:
+            result["ok"] = result["quality"]["ok"]
+            result["continue"] = not result["ok"]
+            result["action"] = "按新阵容核对稿件并重新分版。"
+        return result
     missing = [n for n in ("id", "title", "line", "source") if not getattr(args, n, None)]
     if missing:
         return {"ok": False, "error": "需要 --lineup／--materials 或 " + ",".join("--" + n for n in missing)}
-    return copywrite.write_copy(
+    result = copywrite.write_copy(
         Path(args.root),
         _stamp(args.date),
         args.id,
@@ -667,22 +690,42 @@ def cmd_copy(args) -> dict:
         args.source,
         args.chars,
     )
+    if result.get("code") == "replace_story":
+        result["substitutions"] = [lineup_recovery.withdraw(root, stamp, args.id, result["error"])]
+        result["recovery"] = lineup_recovery.status(root, stamp)
+    return result
 
 
 def cmd_pack(args) -> dict:
     import copywrite
+    import lineup_recovery
+    import page_work
 
-    return copywrite.pack(Path(args.root), _stamp(args.date))
+    root, stamp = Path(args.root), _stamp(args.date)
+    result = copywrite.pack(root, stamp)
+    result["recovery"] = lineup_recovery.status(root, stamp)
+    if result["recovery"].get("open_slots"):
+        result["page_work"] = page_work.save(root, stamp, result, result["recovery"])
+    return result
 
 
 def cmd_compose(args) -> dict:
     import copywrite
 
+    edition.require_current_layout(Path(args.root), _stamp(args.date))
     return copywrite.compose(Path(args.root), _stamp(args.date))
 
 
 def cmd_select(args) -> dict:
-    return edition.save_evidence(Path(args.root), _stamp(args.date), _load_body(args))
+    import lineup_recovery
+    root, stamp = Path(args.root), _stamp(args.date)
+    raw = _load_body(args)
+    request = json.loads(raw)
+    if isinstance(request, dict) and request.get("operation") == "reserve":
+        return lineup_recovery.reserve(root, stamp, request.get("story"), request.get("draft"))
+    if isinstance(request, dict) and request.get("operation") == "status":
+        return lineup_recovery.status(root, stamp)
+    return edition.save_evidence(root, stamp, raw)
 
 
 def cmd_prepare(args) -> dict:

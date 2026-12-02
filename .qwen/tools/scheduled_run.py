@@ -20,6 +20,8 @@ from pathlib import Path
 import edition
 import publish
 import delivery
+import lineup_recovery
+import page_work
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -118,7 +120,8 @@ def _editor_events(pipe, log, disconnected: threading.Event) -> None:
 
 
 def command(argv: list[str], journal: Journal, name: str, timeout: float,
-            progress: Callable[[], None] | None = None, *, editor_stream: bool = False) -> tuple[int, Path, Path]:
+            progress: Callable[[], None] | None = None, *, editor_stream: bool = False,
+            completed: Callable[[], bool] | None = None, completion_grace: float = 5) -> tuple[int, Path, Path]:
     stdout = journal.path / f"{name}.stdout.log"
     stderr = journal.path / f"{name}.stderr.log"
     with stdout.open("wb") as out, stderr.open("wb") as err:
@@ -130,24 +133,9 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
         if editor_stream:
             reader = threading.Thread(target=_editor_events, args=(child.stdout, out, disconnected), daemon=True)
             reader.start()
-        try:
-            deadline = time.monotonic() + timeout
-            next_progress = time.monotonic() + 60
-            while True:
-                if disconnected.is_set():
-                    raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
-                remaining = max(0, deadline - time.monotonic())
-                try:
-                    interval = 2 if editor_stream else 60
-                    child.wait(timeout=min(interval, remaining) if progress or editor_stream else remaining)
-                    break
-                except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        raise
-                    if progress and time.monotonic() >= next_progress:
-                        progress()
-                        next_progress = time.monotonic() + 60
-        except BaseException:
+        completed_early = False
+
+        def stop_child() -> None:
             if child.poll() is None:
                 subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
@@ -155,6 +143,37 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
                 if child.poll() is None:
                     child.kill()
                 child.wait(timeout=10)
+
+        try:
+            deadline = time.monotonic() + timeout
+            next_progress = time.monotonic() + 60
+            completion_at = None
+            while True:
+                if disconnected.is_set():
+                    raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
+                remaining = max(0, deadline - time.monotonic())
+                try:
+                    interval = 2 if editor_stream or completed else 60
+                    child.wait(timeout=min(interval, remaining) if progress or editor_stream or completed else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    if completed:
+                        if completed():
+                            if completion_at is None:
+                                completion_at = time.monotonic()
+                            if time.monotonic() - completion_at >= completion_grace:
+                                stop_child()
+                                completed_early = True
+                                break
+                        else:
+                            completion_at = None
+                    if progress and time.monotonic() >= next_progress:
+                        progress()
+                        next_progress = time.monotonic() + 60
+        except BaseException:
+            stop_child()
             raise
         finally:
             if reader:
@@ -162,7 +181,7 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
                 child.stdout.close()
         if disconnected.is_set():
             raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
-    return child.returncode, stdout, stderr
+    return (0 if completed_early else child.returncode), stdout, stderr
 
 
 def last_record(path: Path) -> dict:
@@ -371,12 +390,23 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
         packed = copywrite.pack(ROOT, stamp)
     except (OSError, ValueError) as exc:
         return {}, "select", f"本期证据或稿件无法读取：{exc}。核对已存原件并修正对应记录后复验。"
+    recovery = lineup_recovery.status(ROOT, stamp)
+    if recovery["open_slots"]:
+        recovery = lineup_recovery.reconcile(ROOT, stamp)
+        if recovery["open_slots"]:
+            plan = page_work.save(ROOT, stamp, packed, recovery)
+            return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "可预排稿": plan["path"]}, ensure_ascii=False)
+        packed = copywrite.pack(ROOT, stamp)
     quality = packed.get("quality", {})
     if quality.get("ok") is not True:
         summary = {key: quality.get(key) for key in ("errors", "pending_ids", "action")}
         return {}, "copy", "按 pack 的缺口仅处理对应稿件，补证或换题后复验。\n" + json.dumps(summary, ensure_ascii=False)
     if not (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
         return {}, "makeup", "将已达标稿件与已核来源的图片交 makeup，按实测正文规划各版并保存版式。"
+    try:
+        edition.require_current_layout(ROOT, stamp)
+    except ValueError as exc:
+        return {}, "makeup", str(exc)
     try:
         context = publish.receipt_context(ROOT, stamp)
     except (OSError, ValueError, TypeError, KeyError):
@@ -423,7 +453,15 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
         quality = result.get("quality", {})
         journal.record("copy", body_chars=quality.get("body_chars"), pending_ids=result.get("pending_ids", []))
         if result.get("code") == "copy_in_progress":
-            raise FailedRun(result["error"], retryable=True)
+            # The other desk may already be producing a useful draft. Keep its
+            # lock owner alive and recheck the saved issue before trying again.
+            import copywrite
+            if copywrite.pack(ROOT, stamp).get("quality", {}).get("ok"):
+                return candidate_check(journal, stamp, attempt, deadline)
+            threading.Event().wait(min(5, max(0, deadline - time.monotonic() - 70)))
+            continue
+        if result.get("recovery", {}).get("open_slots"):
+            return candidate_check(journal, stamp, attempt, deadline)
         if result.get("continue") is True:
             continue
         if quality.get("ok"):
@@ -439,6 +477,28 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
         return {}, "copy_repair", ("查本期 pack 与最近的 copy 回执，按 ID 补证、换题或修复写稿服务；"
                                    "完成输入修正后继续普通写稿批次。" + json.dumps(summary, ensure_ascii=False))
     raise FailedRun("本轮写稿时间已用尽，下次从已保存的稿件和证据继续")
+
+
+def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
+    """Proceed with unaffected assignments while the editor fills an open slot."""
+    import copywrite
+    journal = Journal(stamp, "other_desks")
+    step = 0
+    try:
+        while not stop.is_set() and deadline - time.monotonic() >= 70:
+            state = lineup_recovery.status(ROOT, stamp)
+            if not state["open_slots"]:
+                break
+            preview = page_work.save(ROOT, stamp, copywrite.pack(ROOT, stamp), state)
+            step += 1
+            journal.record("other_desks", page_work=preview["path"], copy_step=step)
+            _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy", "--materials", "--date", stamp],
+                                journal, f"copy-{step}", min(900, deadline - time.monotonic()))
+            if last_record(out).get("continue") is not True:
+                break
+        journal.record("complete", "succeeded", outcome="ready_work_saved")
+    except (OSError, ValueError, KeyError, FailedRun, subprocess.TimeoutExpired) as exc:
+        journal.record("other_desks", "deferred", error=str(exc))
 
 
 def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
@@ -478,6 +538,15 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                   "若是回执退回，由相应独立工位打开原件或指定校样，补实证后复核。" if alternate else "")
         prompt = (f"刊头日期：{stamp}\n当前环节：{stage}\n本轮待办：{reason}\n{action}\n"
                   f"接续当前刊期已落盘成果。{brief}")
+        if stage == "reserve":
+            prompt = (f"你是《星期时报》{stamp} 的备稿编辑。正式撤稿已经生效，当前待补版位：{reason}。"
+                      "其他稿件正在独立处理。先看 pack 的备稿池、预排和本期各线 feed。"
+                      "优先用已核且成稿的同刊备选；同线缺稿时从其他适合的采访线查可承担该职能的题。"
+                      "核实窗口内原件、出处、定位及摘录，交一个不同的合规题目。"
+                      "调用 mcp__desk__select(date,evidence)，evidence 是 {operation:'reserve',story:完整单篇证据} 的 JSON；"
+                      "有真实成稿可附 draft 原文。明示需要独版或分析的按版位要求供稿。"
+                      "看到 replacement_id 后移交排版；还有开放版位就继续。不要将旧稿改 ID 送回，不要手改证据文件。"
+                      f"{action}")
         if turn == 1 and previous_action:
             prompt += f"\n上次未完成的原因：{previous_action}"
         remaining = int(deadline - time.monotonic())
@@ -487,19 +556,41 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
         record_desk_progress(journal, stamp)
         # Use the tested visual model in the coordinator and its independent
         # stations so child requests inherit a supported output-token limit.
-        code, out, err = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash",
-                                  "-p", prompt, "--approval-mode", "auto-edit",
-                                  "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "stream-json"],
-                                 journal, f"qwen-{attempt}-{turn}", remaining,
-                                 progress=lambda: record_desk_progress(journal, stamp), editor_stream=True)
+        stop = threading.Event()
+        partner = None
+        if stage == "reserve":
+            partner = threading.Thread(target=work_other_desks, args=(stamp, deadline, stop), daemon=True)
+            partner.start()
+
+        def reserve_done() -> bool:
+            try:
+                state = lineup_recovery.status(ROOT, stamp)
+                return state.get("ok") is True and not state.get("open_slots")
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+
+        try:
+            code, out, err = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash",
+                                      "-p", prompt, "--approval-mode", "auto-edit",
+                                      "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "stream-json"],
+                                     journal, f"qwen-{attempt}-{turn}", remaining,
+                                     progress=lambda: record_desk_progress(journal, stamp), editor_stream=True,
+                                     completed=reserve_done if stage == "reserve" else None)
+        finally:
+            stop.set()
+            if partner:
+                # A draft already being written keeps its exclusive lock and
+                # may finish; the coordinator can inspect the current issue.
+                partner.join(timeout=5)
         record_desk_progress(journal, stamp)
         journal.record("candidate_review", process_exit=code, feedback_turn=turn)
+        reserve_completed = stage == "reserve" and reserve_done()
         result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
         if stage == "copy":
             result, stage, reason = advance_copy(journal, stamp, attempt, turn, deadline)
         if result.get("ok"):
             return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
-        if transient_qwen_exit(out, err):
+        if not reserve_completed and transient_qwen_exit(out, err):
             raise FailedRun(f"采编服务暂不可用，已保存 {stage} 待办：{reason}", retryable=True, process_exit=code)
         if alternate and state == (stage, reason, tuple(sorted(editorial_inputs(stamp).items()))):
             raise FailedRun(f"{stage} 替代路径仍受阻：{reason}", process_exit=code)

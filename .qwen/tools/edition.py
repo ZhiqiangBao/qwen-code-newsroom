@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from datetime import date, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -129,35 +130,69 @@ def _evidence_path(root: Path, stamp: str) -> Path:
     return root / "desk" / "证据" / f"{stamp}.json"
 
 
-def _validate_evidence(stamp: str, document: dict) -> dict[str, dict]:
+def _validate_evidence(stamp: str, document: dict, *, allow_open: bool = False) -> dict[str, dict]:
     end = issue_date(stamp)
     if not isinstance(document, dict) or document.get("date") != stamp:
         raise ValueError("证据表日期与刊头不符")
     stories = {}
     start = end - timedelta(days=7)
-    for story in _records(document, "stories"):
+    rows = document.get("stories")
+    if not isinstance(rows, list) or (not rows and not allow_open) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("stories 须为非空记录数组")
+    for story in rows:
         sid = _check_story(story, start, end)
         if sid in stories:
             raise ValueError(f"稿件 ID 重复：{sid}")
         stories[sid] = story
-    if sum(story["kind"] == "分析" for story in stories.values()) != 1:
+    analysis_count = sum(story["kind"] == "分析" for story in stories.values())
+    open_analysis = allow_open and any(isinstance(slot, dict) and slot.get("kind") == "分析"
+                                       for slot in _recovery_state(document)["open_slots"])
+    if analysis_count != 1 and not (analysis_count == 0 and open_analysis):
         raise ValueError("本期须选定一篇分析稿")
     return stories
 
 
-def load_evidence(root: Path, stamp: str) -> dict[str, dict]:
+@contextmanager
+def assignment_lock(root: Path, stamp: str):
+    """Serialize the short evidence/draft commit, never a writer or network call."""
+    issue_date(stamp)
+    root = Path(root).resolve()
+    folder = root / "desk" / "证据"
+    folder.mkdir(parents=True, exist_ok=True)
+    if not folder.resolve().is_relative_to(root):
+        raise ValueError("证据目录超出项目范围")
+    path = folder / f".{stamp}.assignment.lock"
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _read_evidence_document(root: Path, stamp: str) -> dict:
     issue_date(stamp)
     path = _evidence_path(root, stamp)
     try:
         document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"无法读取本期证据表：{path.name}") from exc
-    return _validate_evidence(stamp, document)
+    if not isinstance(document, dict) or document.get("date") != stamp:
+        raise ValueError("证据表日期与刊头不符")
+    return document
 
 
-def save_evidence(root: Path, stamp: str, raw: str) -> dict:
-    document = json.loads(raw)
-    stories = _validate_evidence(stamp, document)
+def _write_evidence_document(root: Path, stamp: str, document: dict) -> None:
     path = _evidence_path(root, stamp)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
@@ -165,6 +200,8 @@ def save_evidence(root: Path, stamp: str, raw: str) -> dict:
         try:
             json.dump(document, output, ensure_ascii=False, indent=2)
             output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
         except BaseException:
             output.close()
             temporary.unlink(missing_ok=True)
@@ -173,7 +210,88 @@ def save_evidence(root: Path, stamp: str, raw: str) -> dict:
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _recovery_state(document: dict) -> dict:
+    state = document.get("recovery", {})
+    if not isinstance(state, dict):
+        raise ValueError("撤稿及备选状态无效，请核对证据表")
+    withdrawn = state.get("withdrawn", {})
+    reserves = state.get("reserves", {})
+    slots = state.get("open_slots", [])
+    if not isinstance(withdrawn, dict) or not isinstance(reserves, dict) or not isinstance(slots, list):
+        raise ValueError("撤稿及备选状态无效，请核对证据表")
+    return {"withdrawn": withdrawn, "reserves": reserves, "open_slots": slots}
+
+
+def require_closed(root: Path, stamp: str) -> None:
+    document = _read_evidence_document(root, stamp)
+    slots = _recovery_state(document)["open_slots"]
+    if slots:
+        names = "、".join(str(slot.get("withdrawn_id", "未知")) for slot in slots if isinstance(slot, dict))
+        raise ValueError(f"本期有待接替版位：{names}；提交本期合规备选 reserve（优先同线同体裁，可跨线重排）后再拼版")
+    _validate_evidence(stamp, document)
+
+
+def require_current_layout(root: Path, stamp: str) -> None:
+    """A changed lineup requires an explicitly saved layout for this exact evidence."""
+    root = Path(root).resolve()
+    require_closed(root, stamp)
+    state = _recovery_state(_read_evidence_document(root, stamp))
+    if not state["withdrawn"]:
+        return
+    path = root / "desk" / "版式" / f"{stamp}.json"
+    try:
+        layout = json.loads(path.read_text(encoding="utf-8-sig"))
+        digest = layout.get("assignment_digest") if isinstance(layout, dict) else None
+    except (OSError, ValueError):
+        digest = None
+    if digest != issue_digest(root, stamp):
+        raise ValueError("阵容已撤换，请重新 put 版式并按当前证据重排")
+
+
+def load_evidence(root: Path, stamp: str) -> dict[str, dict]:
+    document = _read_evidence_document(root, stamp)
+    state = _recovery_state(document)
+    stories = _validate_evidence(stamp, document, allow_open=bool(state["open_slots"]))
+    if stories.keys() & state["withdrawn"].keys():
+        raise ValueError("证据表含已撤稿件，禁止重新上版")
+    return stories
+
+
+def save_evidence(root: Path, stamp: str, raw: str) -> dict:
+    root = Path(root).resolve()
+    document = json.loads(raw)
+    stories = _validate_evidence(stamp, document)
+    from lineup_recovery import duplicates_withdrawn, parse_reserves
+    incoming = parse_reserves(root, stamp, document.pop("reserves", []), set(stories))
+    with assignment_lock(root, stamp):
+        path = _evidence_path(root, stamp)
+        state = _recovery_state(_read_evidence_document(root, stamp)) if path.is_file() else _recovery_state({})
+        if state["open_slots"]:
+            raise ValueError("本期仍有待接替版位；请提交 reserve 备选，不得通过 select 恢复撤稿")
+        blocked = (stories.keys() | incoming.keys()) & state["withdrawn"].keys()
+        if blocked:
+            raise ValueError("已撤稿件不能重新入选：" + "、".join(sorted(blocked)))
+        for sid, story in stories.items():
+            retired = duplicates_withdrawn(story, state)
+            if retired:
+                raise ValueError(f"入选稿 {sid} 与已撤稿 {retired} 为同一事件及证据，不得换 ID 重新入选")
+        for sid, reserve in incoming.items():
+            retired = duplicates_withdrawn(reserve["story"], state)
+            if retired:
+                raise ValueError(f"备选 {sid} 与已撤稿 {retired} 为同一事件及证据，不得换 ID 重新入选")
+            if sid in state["reserves"] and state["reserves"][sid] != reserve:
+                raise ValueError(f"备选 {sid} 已存在不同记录，请保留原件并使用新的 ID")
+            state["reserves"][sid] = reserve
+        if stories.keys() & state["reserves"].keys():
+            raise ValueError("已选稿件不能同时作为备选，请使用 reserve 接替")
+        document.pop("recovery", None)
+        if state["withdrawn"] or state["reserves"]:
+            document["recovery"] = state
+        _write_evidence_document(root, stamp, document)
     return {"ok": True, "path": path.relative_to(root).as_posix(), "ids": list(stories),
+            "reserves": list(state["reserves"]),
             "analysis": next(sid for sid, story in stories.items() if story["kind"] == "分析")}
 
 

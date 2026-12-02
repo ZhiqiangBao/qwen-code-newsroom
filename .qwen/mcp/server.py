@@ -347,7 +347,7 @@ def review_inputs(date: str, group: str, id: str = "") -> str:
 
 
 @mcp.tool(
-    description="Save the editor's dated JSON evidence table with chosen stories, source references, and analysis question. Does not write articles.",
+    description="Select this edition's verified stories. Initial evidence may include reserves [{story, draft?}]. To fill an open slot send {operation:'reserve', story: verified alternative, draft?: existing manuscript text}; read {operation:'status'} to see vacancies. A ready substitute is promoted automatically.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

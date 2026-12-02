@@ -1,0 +1,433 @@
+"""Persist withdrawn stories and explicitly supplied reserves in the evidence file.
+
+No network access, content fabrication, or review signatures are performed here.
+The short assignment lock protects a single atomic change of the selected lineup.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import unicodedata
+from urllib.parse import urlsplit
+from datetime import timedelta
+from pathlib import Path
+
+import copywrite
+import edition
+
+
+def _normalized(value: object) -> str:
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+
+
+def _source_keys(story: dict) -> set[tuple[str, str, str]]:
+    result = set()
+    for source in story.get("sources", []):
+        parts = urlsplit(source.get("url", ""))
+        result.add(((parts.hostname or "").lower().removeprefix("www."), parts.path.rstrip("/"), parts.query))
+    return result
+
+
+def duplicates_withdrawn(story: dict, state: dict) -> str:
+    """Return the retired ID when a renamed candidate repeats the same event and evidence."""
+    title = _normalized(story.get("title"))
+    sources = _source_keys(story)
+    facts = {_normalized(fact.get("text")) for fact in story.get("facts", [])}
+    for sid, saved in state["withdrawn"].items():
+        old = saved.get("story", {})
+        if old.get("event_date") != story.get("event_date"):
+            continue
+        old_sources = _source_keys(old)
+        old_facts = {_normalized(fact.get("text")) for fact in old.get("facts", [])}
+        if ((title == _normalized(old.get("title")) and (bool(sources & old_sources) or facts == old_facts))
+                or (sources == old_sources and facts == old_facts)):
+            return sid
+    return ""
+
+
+def _draft_path(root: Path, stamp: str, sid: str) -> Path:
+    path = root / "desk" / "稿件" / stamp / f"{sid}.md"
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"备稿路径超出项目：{sid}")
+    return path
+
+
+def _draft_check(story: dict, text: str) -> dict:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"{story['id']} 备稿为空")
+    meta, body = copywrite.parse_front(text.lstrip("\ufeff"))
+    if (meta.get("id") != story["id"] or meta.get("kind") != story["kind"]
+            or meta.get("line") != story["line"]
+            or meta.get("evidence_digest") != edition.story_digest(story)):
+        raise ValueError(f"{story['id']} 备稿与稿件 ID、体裁、采访线或证据摘要不一致")
+    public = " ".join([body, *(meta.get(key, "") for key in ("kicker", "hed", "deck", "by"))])
+    if (not meta.get("hed") or not body.strip() or edition.INTERNAL.search(public)
+            or copywrite.COT_RE.search(public) or copywrite.STYLE_RE.search(public)):
+        raise ValueError(f"{story['id']} 备稿缺少标题或含内部文字、写作过程、套话")
+    if story["kind"] in {"分析", "深挖"} and len([p for p in re.split(r"\n\s*\n", body) if p.strip()]) < 3:
+        raise ValueError(f"{story['id']} 长稿须至少三段")
+    quality = copywrite._body_quality(story, body)
+    if quality["body_chars"] > 2800:
+        raise ValueError(f"{story['id']} 备稿正文超过单版上限")
+    if not quality["ok"] and story["kind"] == "分析":
+        # A short analysis can retain its unchanged evidence/draft only if a
+        # different actual long article fulfils the issue-wide heavy role.
+        fallback = copywrite._body_quality(story, body, target=350)
+        public = " ".join([body, *(meta.get(key, "") for key in ("kicker", "hed", "deck", "by"))])
+        if (fallback["body_chars"] >= 350 and len([p for p in re.split(r"\n\s*\n", body) if p.strip()]) >= 3
+                and meta.get("hed") and not edition.INTERNAL.search(public)
+                and not copywrite.COT_RE.search(public) and not copywrite.STYLE_RE.search(public)):
+            quality = {**fallback, "short_analysis": True}
+    if not quality["ok"]:
+        raise ValueError(f"{story['id']} 备稿正文未达标：" + "；".join(quality["errors"]))
+    return quality
+
+
+def _reserve_record(root: Path, stamp: str, story: object, draft: object = None) -> dict:
+    if not isinstance(story, dict):
+        raise ValueError("备选必须提供完整单篇证据记录")
+    end = edition.issue_date(stamp)
+    sid = edition._check_story(story, end - timedelta(days=7), end)
+    if draft is None:
+        path = _draft_path(root, stamp, sid)
+        if path.is_file():
+            # A colliding unrelated file must not be replaced or treated as a usable draft.
+            candidate = path.read_text(encoding="utf-8-sig")
+            try:
+                _draft_check(story, candidate)
+            except ValueError as exc:
+                raise ValueError(f"备选 {sid} 的现有稿件不合格或与证据不符，请保留原稿并使用新 ID") from exc
+            draft = candidate
+    quality = _draft_check(story, draft) if draft is not None else None
+    return {"story": copy.deepcopy(story), "draft": draft,
+            "draft_quality": quality, "review_status": "待独立核稿"}
+
+
+def parse_reserves(root: Path, stamp: str, rows: object, active: set[str]) -> dict:
+    if not isinstance(rows, list):
+        raise ValueError("reserves 须为备选数组")
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict) or set(row) - {"story", "draft"}:
+            raise ValueError("每个备选只接受 story 和可选 draft")
+        record = _reserve_record(root, stamp, row.get("story"), row.get("draft"))
+        sid = record["story"]["id"]
+        if sid in out or sid in active:
+            raise ValueError(f"备选 ID 重复或已入选：{sid}")
+        out[sid] = record
+    return out
+
+
+def _slot(root: Path, stamp: str, story: dict, reason: str, stories: dict, state: dict) -> dict:
+    sid = story["id"]
+    # A short failed analysis may still be the planned sole long-form role.
+    # Another already-qualified long article can carry that obligation instead.
+    other_heavy = False
+    for other_sid, other in stories.items():
+        if other_sid == story["id"] or other["kind"] not in {"深挖", "分析"}:
+            continue
+        other_path = _draft_path(root, stamp, other_sid)
+        if other_path.is_file():
+            try:
+                quality = _draft_check(other, other_path.read_text(encoding="utf-8-sig"))
+                other_heavy = quality["han"] >= 2500
+            except ValueError:
+                pass
+        if other_heavy:
+            break
+    heavy = story["kind"] in {"深挖", "分析"} and not other_heavy
+    headline = False
+    layout = root / "desk" / "版式" / f"{stamp}.json"
+    if layout.is_file():
+        try:
+            pages = json.loads(layout.read_text(encoding="utf-8-sig")).get("pages", [])
+            headline = bool(pages and pages[0].get("id") == "a1" and pages[0].get("lead") == sid)
+        except (ValueError, TypeError, AttributeError):
+            pass
+    predecessor = next(((old_id, saved) for old_id, saved in state["withdrawn"].items()
+                        if saved.get("replacement_id") == sid), None)
+    origin = predecessor[1].get("slot_origin", predecessor[0]) if predecessor else sid
+    requires_draft = predecessor is not None
+    return {"withdrawn_id": sid, "slot_origin": origin, "line": story["line"], "kind": story["kind"],
+            "requires_heavy": heavy, "requires_draft": requires_draft, "headline": headline, "reason": reason,
+            "next": (("该席位的替补再次失败，只收已有完整合格成稿的备选；" if requires_draft else "优先已有成稿，也可提交有原件的备选另行约稿；") +
+                     "须有本期可定位原件和事实引用，可跨线重排；重稿需满足 2500 汉字；"
+                     "接替后重排并重新核稿、核图和终审，不得重新使用已撤稿件。")}
+
+
+def _eligible(slot: dict, record: dict) -> bool:
+    story = record["story"]
+    if slot.get("requires_draft") and record.get("draft") is None:
+        return False
+    old_kind, kind = slot["kind"], story["kind"]
+    if old_kind == "分析" and kind != "分析":
+        return False
+    if old_kind != "分析" and kind == "分析":
+        return False
+    if old_kind in {"快讯", "评论"} and kind != old_kind:
+        return False
+    if old_kind in {"普通", "深挖"} and kind not in {"普通", "深挖"}:
+        return False
+    if slot.get("requires_heavy"):
+        if kind not in {"分析", "深挖"}:
+            return False
+        quality = record.get("draft_quality")
+        if quality is not None and quality.get("han", 0) < 2500:
+            return False
+        if quality is None and (story.get("target_chars") or 0) < 2500:
+            return False
+    if slot.get("headline"):
+        if kind not in {"普通", "深挖"}:
+            return False
+        try:
+            edition.check_headline(story)
+        except ValueError:
+            return False
+        quality = record.get("draft_quality")
+        if quality is not None and not 800 <= quality["body_chars"] <= 1200:
+            return False
+    return True
+
+
+def _materialize_draft(root: Path, stamp: str, record: dict, created: list[tuple[Path, bytes]]) -> None:
+    text = record.get("draft")
+    if text is None:
+        if _draft_path(root, stamp, record["story"]["id"]).exists():
+            raise ValueError(f"备选 {record['story']['id']} 的稿件路径已被占用，请核对后重新提交")
+        return
+    story = record["story"]
+    _draft_check(story, text)
+    data = text.encode("utf-8")
+    path = _draft_path(root, stamp, story["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        # Ignore a BOM only for the content comparison; never overwrite an existing file.
+        if path.read_text(encoding="utf-8-sig") != text.lstrip("\ufeff"):
+            raise ValueError(f"备稿 {story['id']} 与现有稿件冲突，请使用新 ID 或核对原稿")
+        return
+    try:
+        with path.open("xb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        if path.is_file() and data.startswith(path.read_bytes()):
+            path.unlink()
+        raise
+    created.append((path, data))
+
+
+def _fill(root: Path, stamp: str, document: dict, state: dict, created: list) -> list[dict]:
+    replacements = []
+    active = {story["id"] for story in document["stories"]}
+    for slot in list(state["open_slots"]):
+        choices = []
+        for sid, record in state["reserves"].items():
+            if (sid in active or sid in state["withdrawn"] or duplicates_withdrawn(record["story"], state)
+                    or not _eligible(slot, record)):
+                continue
+            story = record["story"]
+            choices.append((record.get("draft") is None, story["line"] != slot["line"],
+                            story["kind"] != slot["kind"], sid, record))
+        for _, _, _, sid, record in sorted(choices, key=lambda row: row[:4]):
+            try:
+                _materialize_draft(root, stamp, record, created)
+            except (OSError, ValueError):
+                continue
+            document["stories"].append(copy.deepcopy(record["story"]))
+            active.add(sid)
+            state["open_slots"].remove(slot)
+            state["withdrawn"][slot["withdrawn_id"]]["replacement_id"] = sid
+            del state["reserves"][sid]
+            replacements.append({"withdrawn_id": slot["withdrawn_id"], "replacement_id": sid,
+                                 "line": record["story"]["line"], "kind": record["story"]["kind"],
+                                 "draft_ready": record.get("draft") is not None})
+            break
+    return replacements
+
+
+def _close_surplus(root: Path, stamp: str, document: dict, state: dict) -> list[str]:
+    """Drop empty slots only when the remaining actual issue meets independent hard floors."""
+    if not state["open_slots"]:
+        return []
+    try:
+        stories = edition._validate_evidence(stamp, document)
+    except ValueError:
+        return []
+    quality_report = copywrite.edition_quality_readonly(root, stamp, stories)
+    if not quality_report.get("ok") or not quality_report.get("heavy_ids"):
+        return []
+    total, heavy, headline = 0, False, False
+    for sid, story in stories.items():
+        path = _draft_path(root, stamp, sid)
+        if not path.is_file():
+            return []
+        try:
+            quality = _draft_check(story, path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError):
+            return []
+        total += quality["body_chars"]
+        heavy = heavy or (story["kind"] in {"深挖", "分析"} and quality["han"] >= 2500)
+        if story["kind"] in {"普通", "深挖"} and 800 <= quality["body_chars"] <= 1200:
+            try:
+                edition.check_headline(story)
+                headline = True
+            except ValueError:
+                pass
+    if total < 18000 or not heavy or not headline or len(stories) > 20:
+        return []
+    closed = [slot["withdrawn_id"] for slot in state["open_slots"]]
+    for sid in closed:
+        state["withdrawn"][sid]["resolution"] = "裁掉版位；待重新分版并复验整期"
+    state["open_slots"].clear()
+    return closed
+
+
+def _commit(root: Path, stamp: str, document: dict, state: dict, created: list) -> None:
+    document["recovery"] = state
+    try:
+        edition._validate_evidence(stamp, document, allow_open=bool(state["open_slots"]))
+        edition._write_evidence_document(root, stamp, document)
+    except BaseException:
+        for path, data in reversed(created):
+            if path.is_file() and path.read_bytes() == data:
+                path.unlink()
+        raise
+
+
+def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withdrawn_id: str = "", closed: list | None = None) -> dict:
+    first = replacements[0] if replacements else {}
+    return {"ok": True, "date": stamp, "changed": changed, "withdrawn_id": withdrawn_id or first.get("withdrawn_id", ""),
+            "replacement_id": first.get("replacement_id", ""), "replacements": replacements,
+            "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": copy.deepcopy(state["open_slots"]),
+            "reserve_ids": sorted(state["reserves"]),
+            "next": (("该席位已连续失败，请提交已有完整合格成稿的备选 reserve，或待其余稿满足整期条件后裁位。"
+                       if any(slot.get("requires_draft") for slot in state["open_slots"]) else
+                       "提交有原件的备选 reserve；保留其他稿件继续写作。") if state["open_slots"] else
+                     "重新预算、排版、生成候选并进行独立核稿、核图和终审。" if changed else "继续现有编辑流程。")}
+
+
+def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
+    root = Path(root).resolve()
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("撤稿须说明具体原因")
+    with edition.assignment_lock(root, stamp):
+        document = edition._read_evidence_document(root, stamp)
+        state = edition._recovery_state(document)
+        stories = edition._validate_evidence(stamp, document, allow_open=bool(state["open_slots"]))
+        if story_id in state["withdrawn"]:
+            previous = state["withdrawn"][story_id].get("replacement_id", "")
+            replacements = ([{"withdrawn_id": story_id, "replacement_id": previous}] if previous else [])
+            result = _result(stamp, state, replacements, changed=False, withdrawn_id=story_id)
+            result["layout_stale"] = status(root, stamp)["layout_stale"]
+            return result
+        story = stories.get(story_id)
+        if story is None:
+            raise ValueError(f"稿件 {story_id} 不在当前入选稿中")
+        reason = reason.strip()
+        slot = _slot(root, stamp, story, reason, stories, state)
+        path = _draft_path(root, stamp, story_id)
+        draft = path.read_text(encoding="utf-8-sig") if path.is_file() else None
+        state["withdrawn"][story_id] = {"story": copy.deepcopy(story), "draft": draft, "reason": reason,
+                                         "slot_origin": slot["slot_origin"]}
+        document["stories"] = [s for s in document["stories"] if s["id"] != story_id]
+        state["open_slots"].append(slot)
+        created = []
+        try:
+            replacements = _fill(root, stamp, document, state, created)
+            closed = _close_surplus(root, stamp, document, state)
+            _commit(root, stamp, document, state, created)
+        except BaseException:
+            for path, data in reversed(created):
+                if path.is_file() and path.read_bytes() == data:
+                    path.unlink()
+            raise
+        return _result(stamp, state, replacements, changed=True, withdrawn_id=story_id, closed=closed)
+
+
+def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> dict:
+    root = Path(root).resolve()
+    record = _reserve_record(root, stamp, story, draft)
+    sid = record["story"]["id"]
+    with edition.assignment_lock(root, stamp):
+        document = edition._read_evidence_document(root, stamp)
+        state = edition._recovery_state(document)
+        active = {s["id"] for s in document.get("stories", [])}
+        if sid in state["withdrawn"]:
+            raise ValueError(f"备选 {sid} 已撤稿，不得重新作为备选")
+        if sid in active:
+            previous = next((old for old, saved in state["withdrawn"].items()
+                             if saved.get("replacement_id") == sid), "")
+            existing = next(s for s in document["stories"] if s["id"] == sid)
+            if previous and existing == record["story"]:
+                if record.get("draft") is not None:
+                    path = _draft_path(root, stamp, sid)
+                    if not path.is_file() or path.read_text(encoding="utf-8-sig") != record["draft"].lstrip("\ufeff"):
+                        raise ValueError(f"备选 {sid} 已接替但稿件不同，请按正常写稿流程处理")
+                result = _result(stamp, state, [{"withdrawn_id": previous, "replacement_id": sid}], changed=False)
+                result["layout_stale"] = status(root, stamp)["layout_stale"]
+                return result
+            raise ValueError(f"备选 {sid} 已入选，不得重复提交")
+        retired = duplicates_withdrawn(record["story"], state)
+        if retired:
+            raise ValueError(f"备选 {sid} 与已撤稿 {retired} 为同一事件及证据，不得换 ID 重新入选")
+        previous_record = state["reserves"].get(sid)
+        if previous_record is not None and previous_record != record:
+            previous = previous_record
+            if previous.get("story") != record["story"] or previous.get("draft") is not None or record.get("draft") is None:
+                raise ValueError(f"备选 {sid} 已有不同记录，请保留原件并使用新的 ID")
+        state["reserves"][sid] = record
+        created = []
+        try:
+            replacements = _fill(root, stamp, document, state, created)
+            closed = _close_surplus(root, stamp, document, state)
+            if previous_record != record or replacements or closed:
+                _commit(root, stamp, document, state, created)
+        except BaseException:
+            for path, data in reversed(created):
+                if path.is_file() and path.read_bytes() == data:
+                    path.unlink()
+            raise
+        return _result(stamp, state, replacements, changed=bool(replacements or closed), closed=closed)
+
+
+def reconcile(root: Path, stamp: str) -> dict:
+    """Retry saved reserves and retire unnecessary slots without regenerating content."""
+    root = Path(root).resolve()
+    with edition.assignment_lock(root, stamp):
+        document = edition._read_evidence_document(root, stamp)
+        state = edition._recovery_state(document)
+        created = []
+        try:
+            replacements = _fill(root, stamp, document, state, created)
+            closed = _close_surplus(root, stamp, document, state)
+            changed = bool(replacements or closed)
+            if changed:
+                _commit(root, stamp, document, state, created)
+        except BaseException:
+            for path, data in reversed(created):
+                if path.is_file() and path.read_bytes() == data:
+                    path.unlink()
+            raise
+        if not changed:
+            return status(root, stamp)
+        return _result(stamp, state, replacements, changed=True, closed=closed)
+
+
+def status(root: Path, stamp: str) -> dict:
+    root = Path(root).resolve()
+    edition.issue_date(stamp)
+    if not edition._evidence_path(root, stamp).is_file():
+        return _result(stamp, {"withdrawn": {}, "reserves": {}, "open_slots": []}, [], changed=False)
+    state = edition._recovery_state(edition._read_evidence_document(root, stamp))
+    result = _result(stamp, state, [], changed=False)
+    if state["withdrawn"]:
+        try:
+            edition.require_current_layout(root, stamp)
+        except ValueError:
+            result["layout_stale"] = True
+            if not state["open_slots"]:
+                result["next"] = "按当前阵容重新 put 版式，再生成候选并重新核稿、核图和终审。"
+    return result

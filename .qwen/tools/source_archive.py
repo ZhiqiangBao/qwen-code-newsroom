@@ -115,7 +115,7 @@ def _valid_snapshot(root: Path, row: dict) -> bool:
     body = (root / body_path).resolve()
     if not raw.is_relative_to(root) or not body.is_relative_to(root) or not raw.is_file() or not body.is_file():
         return False
-    if raw.stat().st_size > MAX_ORIGINAL_BYTES:
+    if raw.stat().st_size > MAX_ORIGINAL_BYTES or body.stat().st_size > MAX_BODY_CHARS * 4:
         return False
     return (hashlib.sha256(raw.read_bytes()).hexdigest() == snapshot.get("sha256")
             and hashlib.sha256(body.read_bytes()).hexdigest() == snapshot.get("body_sha256"))

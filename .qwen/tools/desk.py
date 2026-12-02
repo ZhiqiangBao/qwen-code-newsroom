@@ -391,7 +391,8 @@ def cmd_collect(args) -> dict:
             problems.append({"url": url, "error": str(exc)})
             return None
     materials = catalog.collect_materials(feeds, prior, date.today().isoformat(),
-                                          allow_fetch=date.today().isoformat() < end, on_page=retain)
+                                          allow_fetch=date.today().isoformat() < end, on_page=retain,
+                                          snapshot_valid=lambda row: source_archive._valid_snapshot(root, row))
     materials = source_archive.merge(root, stamp, materials)
     quotes = cmd_quotes(args, refresh=True)
     return {"materials_path": f"desk/素材/{stamp}/资料.json", "materials_total": len(materials),

@@ -724,7 +724,7 @@ def _material_text(raw: str) -> str:
 
 
 def collect_materials(feeds: dict, previous: list, observed_date: str, allow_fetch: bool = True,
-                      per_line: int = 5, on_page=None) -> list:
+                      per_line: int = 5, on_page=None, snapshot_valid=None) -> list:
     """Accumulate dated excerpts; optionally retain the same fetched page bytes."""
     out = list(previous)
     positions = {canonical_url(row.get("url") or ""): i for i, row in enumerate(out) if isinstance(row, dict)}
@@ -736,7 +736,8 @@ def collect_materials(feeds: dict, previous: list, observed_date: str, allow_fet
                 continue
             pos = positions.get(url)
             old = out[pos] if pos is not None else None
-            if old and old.get("snapshot"):
+            if (old and old.get("snapshot") and
+                    (snapshot_valid is None or snapshot_valid(old))):
                 continue
             text = _material_text(row.get("excerpt") or (old or {}).get("excerpt") or "")
             origin = (old or {}).get("excerpt_origin") or "rss"

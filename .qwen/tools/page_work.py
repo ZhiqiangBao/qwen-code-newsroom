@@ -6,6 +6,7 @@ from functools import lru_cache
 
 import edition
 import json
+import time
 from pathlib import Path
 
 from issue_quality import PAGE_LINES
@@ -269,7 +270,8 @@ def save(root: Path, stamp: str, packed: dict, recovery: dict) -> dict:
     return result
 
 
-def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None) -> dict:
+def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None,
+         _projecting: bool = False) -> dict:
     """Find a complete legal partition of the approved copy, without writing a layout.
 
     Figures are deliberately left to the editor: the returned pages assume no wide
@@ -397,4 +399,144 @@ def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None) -
             ids = reachable[nearest]
             actions.append(f"{line}线候选组合 {'、'.join(ids)} 共 {nearest} 字，距一版下限差 {2200 - nearest} 字；可在有事实依据时补充该组合，或替换稿件后重新检查全刊。")
     actions.append("全部稿件须排入 8–10 版且至少一篇重稿独占内版；请按上述各线稿件调整后重新检查。")
-    return {"ok": False, "pages": [], "actions": actions}
+    result = {"ok": False, "pages": [], "actions": actions}
+    if not _projecting:
+        proposal = _revision_projection(root, stamp, packed, evidence, stories, leads)
+        if proposal:
+            result["revision_plan"] = proposal
+            result["actions"].insert(0, "已找到经精确分版器复核的数值投影；按 revision_plan 用 select.revise_story 逐篇修订，实际落稿后重新 pack。")
+    return result
+
+
+def _revision_projection(root: Path, stamp: str, packed: dict, evidence: dict,
+                         stories: list[dict], leads: list[int]) -> dict | None:
+    """Bounded search: preserve heavy copy, change at most one story per page."""
+    if not leads or len(stories) > 20:
+        return None
+    deadline = time.monotonic() + 1.5
+    @lru_cache(None)
+    def options(indices: tuple[int, ...]):
+        n = len(indices)
+        if not n or n > 12:
+            return ()
+        totals = [0] * (1 << n)
+        briefs = sum(1 << j for j, i in enumerate(indices) if stories[i]["kind"] == "快讯")
+        groups = [[] for _ in indices]
+        for mask in range(1, 1 << n):
+            if mask % 256 == 0 and time.monotonic() > deadline:
+                raise TimeoutError
+            bit = mask & -mask
+            j = bit.bit_length() - 1
+            totals[mask] = totals[mask ^ bit] + stories[indices[j]]["chars"]
+            if mask & briefs and mask & briefs != briefs:
+                continue
+            group = tuple(indices[k] for k in range(n) if mask & (1 << k))
+            if all(stories[i]["kind"] == "快讯" for i in group):
+                continue
+            size = totals[mask]
+            is_heavy = len(group) == 1 and stories[group[0]]["heavy"]
+            if 2200 <= size <= 2800:
+                groups[j].append((mask, is_heavy, None, 0))
+            else:
+                delta = 2200 - size if size < 2200 else 2800 - size
+                for i in group:
+                    story = stories[i]
+                    desired = story["chars"] + delta
+                    if story["heavy"] or story["kind"] == "快讯" or not 350 <= desired <= 2800:
+                        continue
+                    groups[j].append((mask, False, (i, desired, min(2800, desired + max(0, 2800 - (size + delta)))), abs(delta)))
+        @lru_cache(None)
+        def visit(mask):
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            if not mask:
+                return {(0, False): (0, 0, (), ())}
+            first = (mask & -mask).bit_length() - 1
+            best = {}
+            for group, is_heavy, edit, distance in groups[first]:
+                if group & mask != group:
+                    continue
+                for (count, heavy), (nedit, cost, changes, pages) in visit(mask ^ group).items():
+                    key = (count + 1, heavy or is_heavy)
+                    value = (nedit + bool(edit), cost + distance,
+                             changes + ((edit,) if edit else ()), pages + (group,))
+                    if key not in best or value[:2] < best[key][:2]:
+                        best[key] = value
+            return best
+        return tuple((count, heavy, *value) for (count, heavy), value in visit((1 << n) - 1).items())
+
+    best = None
+    for lead in leads:
+        if time.monotonic() > deadline:
+            return None
+        companions = [None] + [i for i, item in enumerate(stories) if i != lead and item["kind"] == "普通"
+                               and not item["heavy"] and 350 <= item["chars"] <= 700]
+        for companion in companions:
+            front = {lead} | ({companion} if companion is not None else set())
+            edit = ((companion, 500, 500),) if companion is not None and stories[companion]["chars"] > 500 else ()
+            if stories[lead]["chars"] + (min(500, stories[companion]["chars"]) if companion is not None else 0) > 2000:
+                continue
+            choices = {(0, False): (len(edit), sum(abs(stories[i]["chars"] - value) for i, value, _ in edit), edit)}
+            for letter, line in PAGE_LINES.items():
+                indices = tuple(i for i, item in enumerate(stories) if i not in front and item["line"] == line)
+                if not indices and letter == "e":
+                    continue
+                try:
+                    line_options = options(indices)
+                except TimeoutError:
+                    return None
+                updated = {}
+                for (count, heavy), (edits, cost, changes) in choices.items():
+                    for n, has_heavy, added, extra, new_changes, _ in line_options:
+                        key = (count + n, heavy or has_heavy)
+                        value = (edits + added, cost + extra, changes + new_changes)
+                        if key[0] <= 9 and (key not in updated or value[:2] < updated[key][:2]):
+                            updated[key] = value
+                choices = updated
+                if not choices:
+                    break
+            for (count, heavy), (nedit, cost, changes) in choices.items():
+                if not 7 <= count <= 9 or not heavy or not changes:
+                    continue
+                projected_total = sum(item["chars"] for item in stories) + sum(value - stories[i]["chars"] for i, value, _ in changes)
+                if projected_total < 18000:
+                    continue
+                candidate = (nedit, cost, changes)
+                if best is None or candidate[:2] < best[:2]:
+                    best = candidate
+    if best is None:
+        return None
+    _, cost, changes = best
+    sizes = {stories[i]["id"]: value for i, value, _ in changes}
+    projected = {**packed, "quality": {**packed["quality"], "items": [
+        {**row, "body_chars": sizes.get(row["id"], row["body_chars"])} for row in packed["quality"]["items"]]}}
+    projected["quality"]["body_chars"] = sum(row["body_chars"] for row in projected["quality"]["items"])
+    checked = plan(root, stamp, projected, stories=evidence, _projecting=True)
+    if not checked["ok"] or any(not page.get("lead") for page in checked["pages"]):
+        return None
+    revisions = []
+    remaining_slack = projected["quality"]["body_chars"] - 18000
+    for i, value, upper in changes:
+        original = stories[i]["chars"]
+        sid = stories[i]["id"]
+        page = next(page for page in checked["pages"] if sid in [page.get("lead"), *page.get("articles", []), *page.get("shorts", [])])
+        if page["id"] == "a1":
+            lower, ceiling = 350, 500
+        else:
+            ids = [page["lead"], *page.get("articles", []), *page.get("shorts", [])]
+            page_other = sum(sizes.get(item["id"], item["chars"]) for item in stories if item["id"] in ids and item["id"] != sid)
+            lower, ceiling = max(350, 2200 - page_other), min(2800, 2800 - page_other)
+        if value > original:
+            minimum, maximum = value, min(upper, ceiling, value + 50)
+        else:
+            minimum, maximum = max(lower, value - min(50, remaining_slack)), value
+            remaining_slack -= value - minimum
+        if sum(changed in [page.get("lead"), *page.get("articles", []), *page.get("shorts", [])]
+               for changed in sizes) > 1:
+            minimum = maximum = value
+        revisions.append({"id": stories[i]["id"], "current_chars": original, "projected_chars": value,
+                          "min_chars": minimum, "max_chars": maximum,
+                          "evidence_digest": edition.story_digest(evidence[stories[i]["id"]])})
+    return {"status": "数值投影，非成稿或签样", "revisions": revisions, "revision_count": len(revisions),
+            "total_change_chars": cost, "projected_total_chars": projected["quality"]["body_chars"],
+            "pages": checked["pages"], "note": "区间需以可核实证据支持；正式修订落稿后必须重新 pack、复排和终审。"}

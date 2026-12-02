@@ -55,7 +55,7 @@ class _IssueReader(HTMLParser):
             if sid:
                 if self.story is not None:
                     self.errors.append(f"稿件嵌套：{sid}")
-                self.story = {"id": sid, "paragraphs": [], "started": False, "flow": next((entry[1] for entry in reversed(self.stack) if "flow" in entry[1]), set())}
+                self.story = {"id": sid, "paragraphs": [], "kicker": "", "started": False, "flow": next((entry[1] for entry in reversed(self.stack) if "flow" in entry[1]), set())}
                 self.page["stories"].append(self.story)
             if tag == "figure" and self.story is None:
                 self.errors.append("图片不在稿件内，无法确定归属")
@@ -100,6 +100,8 @@ class _IssueReader(HTMLParser):
     def handle_data(self, data):
         if self.stack and self.stack[-1][2]:
             return
+        if self.story is not None and any("kicker" in classes for _, classes, _ in self.stack):
+            self.story["kicker"] += data
         if self.paragraph is not None:
             self.paragraph.append(data)
         if self.caption is not None:
@@ -178,6 +180,9 @@ def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
                 errors.append(f"稿件缺少出稿证据：{sid}")
                 meta = {}
             kind, line = meta.get("kind"), meta.get("line")
+            kicker = item.pop("kicker").strip()
+            if not legacy and line and any(part.strip() in {line, line + "版"} for part in re.split(r"[·｜|]", kicker)):
+                errors.append(f"{pid} 稿件 {sid} 的眉题重复印出栏目名「{line}」，版名只在版头标示")
             if not kind or not line:
                 errors.append(f"稿件缺少类型或采访线：{sid}")
             if pid[:1] in PAGE_LINES and line != PAGE_LINES[pid[0]]:

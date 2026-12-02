@@ -718,7 +718,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     def field(value: str) -> str:
         return re.sub(r"[\r\n]+", " ", str(value or "")).strip()
     hed = field(meta.get("hed") or title)
-    kicker = field(meta.get("kicker") or line)
+    kicker = field(meta.get("kicker") or "")
     deck = field(meta.get("deck") or "")
     by = field(meta.get("by") or "本报综合")
     via = field(result.get("via") or "")
@@ -1418,13 +1418,14 @@ def render_article(meta: dict, body: str, story: dict, lead: bool = False, figur
     sid = html.escape(meta.get("id") or "", quote=True)
     hed_class = "xxl" if lead else KIND_HED.get(kind, "l")
     tag = "h2" if lead else "h3"
-    kicker = html.escape(meta.get("kicker") or "")
+    kicker = html.escape(catalog.article_kicker(meta.get("kicker") or "", story.get("line") or meta.get("line") or ""))
     if kind == "分析" and "分析" not in kicker:
         kicker = f"{kicker} · 分析" if kicker else "分析"
     hed = html.escape(meta.get("hed") or "")
     deck = html.escape(meta.get("deck") or "")
     by = html.escape(meta.get("by") or "")
-    head = f'<header class="article-heading"><p class="kicker">{kicker}</p>\n<{tag} class="hed {hed_class}">{hed}</{tag}>\n'
+    eyebrow = f'<p class="kicker">{kicker}</p>\n' if kicker else ""
+    head = f'<header class="article-heading">{eyebrow}<{tag} class="hed {hed_class}">{hed}</{tag}>\n'
     if deck:
         head += f'<p class="deck">{deck}</p>\n'
     if by:
@@ -1457,11 +1458,12 @@ def _page_label(page: dict) -> str:
 
 def render_folio(page: dict, dt: date, week: str) -> str:
     pid = str(page.get("id") or "").upper()
+    label = re.sub(rf"^{re.escape(pid)}(?:\s+|[·｜|]\s*)", "", _page_label(page), count=1, flags=re.I)
     date_s = f"{dt.year} 年 {dt.month} 月 {dt.day} 日　星期{week}"
     return (
         f'<header class="folio">'
         f"<span>{html.escape(date_s)}</span>"
-        f"<span>{html.escape(_page_label(page))}</span>"
+        f'<strong class="section-name">{html.escape(label)}</strong>'
         f"<span>{html.escape(pid)}</span>"
         f"</header>"
     )

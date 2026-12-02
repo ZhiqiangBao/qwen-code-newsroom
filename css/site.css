@@ -18,6 +18,7 @@ a:hover{text-decoration:underline}
 .folio,.foot{display:flex;justify-content:space-between;font-family:"Libre Franklin","Noto Serif SC",sans-serif;
  font-size:9.5px;letter-spacing:.13em;text-transform:uppercase}
 .folio{padding-bottom:4px;border-bottom:1px solid var(--ink)}
+.folio .section-name{font:700 19px/1.2 "Noto Serif SC",SimSun,serif;letter-spacing:.04em}
 .foot{margin-top:14px;padding-top:6px;border-top:1px solid var(--ink)}
 .vr{border-left:1px solid var(--hair);padding-left:13px}
 hr{border:0;border-top:1px solid var(--ink);margin:0}

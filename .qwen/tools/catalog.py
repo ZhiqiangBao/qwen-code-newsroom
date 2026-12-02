@@ -43,6 +43,12 @@ def suggest_chars(kind: str, n_flash: int = 0) -> int:
     return KIND_CHARS.get(kind, KIND_CHARS["普通"])
 
 
+def article_kicker(text: str, section: str) -> str:
+    """Keep editorial kicker text while leaving the section name to the folio."""
+    parts = [part.strip() for part in re.split(r"[·｜|]", text or "")]
+    return " · ".join(part for part in parts if part and part not in {section, section + "版"})
+
+
 def load(root: Path | None = None) -> dict:
     base = root or ROOT
     return json.loads((base / "desk" / "feeds.json").read_text(encoding="utf-8"))

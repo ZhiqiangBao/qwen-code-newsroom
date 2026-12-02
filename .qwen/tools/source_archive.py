@@ -122,6 +122,97 @@ def _valid_snapshot(root: Path, row: dict) -> bool:
             and hashlib.sha256(body.read_bytes()).hexdigest() == snapshot.get("body_sha256"))
 
 
+def evidence_report(root: Path, stamp: str, *, document: dict | None = None) -> dict:
+    """Read-only source coverage; cache integrity is not editorial sign-off."""
+    import re
+    import copywrite
+    root = Path(root).resolve()
+    document = document if document is not None else edition._read_evidence_document(root, stamp)
+    state = edition._recovery_state(document)
+    stories = edition._validate_evidence(stamp, document, allow_open=bool(state["open_slots"]))
+    cached = {}
+    for row in read(root, stamp)["materials"]:
+        if _valid_snapshot(root, row):
+            cached[catalog.canonical_url(row.get("url") or "")] = row["snapshot"]
+    runs = sorted((root / "schedule" / stamp).glob("*source_check*/run.json"), reverse=True)
+    complete, failures = False, {}
+    if runs:
+        try:
+            run = json.loads(runs[0].read_text(encoding="utf-8-sig"))
+            complete = run.get("stage") == "complete" and run.get("status") in {"succeeded", "deferred"}
+            if complete:
+                files = sorted(runs[0].parent.glob("selected-*.stdout.log"),
+                               key=lambda p: int(p.name.split("-")[1].split(".")[0]))
+                last = None
+                for path in files:
+                    for line in path.read_text(encoding="utf-8-sig").splitlines():
+                        try:
+                            result = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(result, dict) or result.get("selected") is not True:
+                            continue
+                        last = result
+                        for failure in result.get("failures") or []:
+                            key = catalog.canonical_url(failure.get("url") or "")
+                            if key:
+                                failures[key] = True
+                complete = bool(last and last.get("ok") is True and "next_offset" in last
+                                and last["next_offset"] is None)
+        except (OSError, ValueError, TypeError, IndexError):
+            complete = False
+    def normalized(text):
+        return re.sub(r"\s+", "", text or "").casefold()
+    bodies = {}
+    output = []
+    for sid, story in stories.items():
+        if sid in state["withdrawn"]:
+            continue
+        sources = {s["id"]: s for s in story["sources"]}
+        view, excluded = copywrite._reportable_evidence(story)
+        facts = []
+        for fact in view["facts"]:
+            number = fact["_original_index"]
+            refs = []
+            for ref in fact["refs"]:
+                url = sources[ref["source"]]["url"]
+                key = catalog.canonical_url(url)
+                snap = cached.get(key)
+                if snap:
+                    if key not in bodies:
+                        try:
+                            bodies[key] = normalized((root / snap["body_path"]).read_text(encoding="utf-8"))
+                        except (OSError, UnicodeError):
+                            bodies[key] = ""
+                    excerpt = normalized(ref.get("excerpt"))
+                    match = bool(excerpt and excerpt in bodies[key])
+                    refs.append({"url": url, "sha256": snap["sha256"], "status": "available" if match else "needs_review"})
+                else:
+                    refs.append({"url": url, "sha256": None,
+                                 "status": "failed" if complete and key in failures else "pending"})
+            statuses = {ref["status"] for ref in refs}
+            status = ("ready" if "available" in statuses else "needs_review" if "needs_review" in statuses else
+                      "pending" if "pending" in statuses or not refs else "missing")
+            action = {"ready": "逐项核对原件，独立核稿仍须签收。", "needs_review": "打开留存原件核对定位及摘录，必要时补证。",
+                      "pending": "等待来源检查完成或定向打开原件。", "missing": "先重取或核实替代原件，补证后定向修订；仍无法支持时换题。"}[status]
+            facts.append({"number": number, "status": status, "sources": refs, "action": action})
+        for entry in excluded:
+            number = entry["fact"]
+            if entry["type"] != "无可报道引用" or copywrite._internal_evidence_type(str(story["facts"][number - 1].get("text") or "")):
+                continue
+            facts.append({"number": number, "status": "pending", "sources": [],
+                          "action": "该事实没有可核引用，先补证并核对原件。"})
+        facts.sort(key=lambda fact: fact["number"])
+        statuses = {fact["status"] for fact in facts}
+        status = ("pending" if not facts else "missing" if "missing" in statuses else "pending" if "pending" in statuses else
+                  "needs_review" if "needs_review" in statuses else "ready")
+        output.append({"id": sid, "evidence_digest": edition.story_digest(story), "status": status,
+                       "facts": facts, "excluded_editorial": excluded, "action": {"ready": "交独立核稿，不能推定通过。",
+                       "needs_review": "核对留存原件与事实；必要时补证。", "pending": "完成来源检查后再决定。",
+                       "missing": "先补证或核实替代来源并定向修订；仍不足时正式撤稿并提交已核备选。"}[status]})
+    return {"ok": True, "date": stamp, "complete": complete, "stories": output}
+
+
 def _stored_bytes(folder: Path) -> int:
     """Count actual on-disk bytes once per stored original/body file, including orphans."""
     originals = folder / "原件"

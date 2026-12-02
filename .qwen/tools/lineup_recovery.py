@@ -462,7 +462,8 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
                      "重新预算、排版、生成候选并进行独立核稿、核图和终审。" if changed else "继续现有编辑流程。")}
 
 
-def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
+def withdraw(root: Path, stamp: str, story_id: str, reason: str, *, expected_digest: str | None = None,
+             precondition=None, provenance: dict | None = None) -> dict:
     root = Path(root).resolve()
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("撤稿须说明具体原因")
@@ -470,6 +471,12 @@ def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
         document = edition._read_evidence_document(root, stamp)
         state = edition._recovery_state(document)
         stories = edition._validate_evidence(stamp, document, allow_open=bool(state["open_slots"]))
+        if expected_digest is not None:
+            current = stories.get(story_id)
+            if current is None or edition.story_digest(current) != expected_digest:
+                raise ValueError("撤稿请求已过期：稿件不在当前阵容或证据摘要已改变")
+            if precondition is not None:
+                precondition(document, current)
         if story_id in state["withdrawn"]:
             if _balance_heavy(root, stamp, document, state):
                 _commit(root, stamp, document, state, [])
@@ -487,6 +494,8 @@ def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
         draft = path.read_text(encoding="utf-8-sig") if path.is_file() else None
         state["withdrawn"][story_id] = {"story": copy.deepcopy(story), "draft": draft, "reason": reason,
                                          "slot_origin": slot["slot_origin"]}
+        if provenance is not None:
+            state["withdrawn"][story_id]["withdrawal_evidence"] = copy.deepcopy(provenance)
         document["stories"] = [s for s in document["stories"] if s["id"] != story_id]
         state["open_slots"].append(slot)
         _balance_heavy(root, stamp, document, state)

@@ -120,6 +120,15 @@ def feed(line: str = "", date: str = "", url: str = "") -> str:
 
 
 @mcp.tool(
+    description="Read-only source coverage for each fact of currently selected stories, based on verified cached originals and the latest completed source check. Does not perform network access or approve copy.",
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True),
+    structured_output=False,
+)
+def source_status(date: str) -> str:
+    return _json(_run(["source-status", "--date", date.strip()], timeout=60))
+
+
+@mcp.tool(
     description="Weibo/Baidu/IT之家/Douban/Bilibili hot lists. Writes 榜单.json. Returns n, headline_pool, counts.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
@@ -354,7 +363,7 @@ def review_inputs(date: str, group: str, id: str = "") -> str:
 
 
 @mcp.tool(
-    description="Select verified stories and optional reserves [{story,draft?}]. Fill an opening with {operation:'reserve',story:verified alternative,draft?:existing manuscript}. If the slot requires finished copy, the writer takes that assignment. Resume a registered reserve with {operation:'write_reserve',id}. Inspect vacancies with {operation:'status'}.",
+    description="Select verified stories or reserve a replacement. Inspect vacancies with {operation:'status'}. After checking originals and alternatives, withdraw a current story with {operation:'withdraw',id,evidence_digest,cause:'missing_source'|'copy_review',reason,alternatives_checked}; copy_review additionally requires current fingerprint and receipt_sha256. Missing-source withdrawals require a completed source-status check with an unverified fact. Resume a registered reserve with {operation:'write_reserve',id}.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

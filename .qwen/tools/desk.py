@@ -534,6 +534,11 @@ def cmd_source(args) -> dict:
     return result
 
 
+def cmd_source_status(args) -> dict:
+    import source_archive
+    return source_archive.evidence_report(Path(args.root), _stamp(args.date))
+
+
 def cmd_check(args) -> dict:
     cfg = _cfg(Path(args.root))
     rows = catalog.check_feeds(cfg)
@@ -879,6 +884,45 @@ def cmd_select(args) -> dict:
     root, stamp = Path(args.root), _stamp(args.date)
     raw = _load_body(args)
     request = json.loads(raw)
+    if isinstance(request, dict) and request.get("operation") == "withdraw":
+        import hashlib
+        sid, digest = request.get("id"), request.get("evidence_digest")
+        cause, reason = request.get("cause"), request.get("reason")
+        alternatives = request.get("alternatives_checked")
+        if (not isinstance(sid, str) or not edition.ID.fullmatch(sid)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or cause not in {"missing_source", "copy_review"}
+                or not isinstance(reason, str) or len(reason.strip()) < 12
+                or not isinstance(alternatives, str) or len(alternatives.strip()) < 12):
+            raise ValueError("撤稿须提供当前 ID、证据摘要、原因及已尝试的原件或替代核实过程")
+        def check(document, story):
+            if cause == "missing_source":
+                import source_archive
+                report = source_archive.evidence_report(root, stamp, document=document)
+                row = next((item for item in report["stories"] if item["id"] == sid), None)
+                if not report["complete"] or not row or row["status"] != "missing":
+                    raise ValueError("尚未确认本稿存在不可核事实；先完成取材并核实原件或替代来源")
+            else:
+                import publish
+                fingerprint, expected, _, _ = publish.receipt_context(root, stamp)
+                if request.get("fingerprint") != fingerprint:
+                    raise ValueError("核稿退回不属于当前候选指纹")
+                receipt_path = root / "desk" / "版面" / stamp / "核稿.json"
+                data = receipt_path.read_bytes()
+                if request.get("receipt_sha256") != hashlib.sha256(data).hexdigest():
+                    raise ValueError("核稿回执已改变或回执摘要不符")
+                receipt = json.loads(data.decode("utf-8-sig"))
+                publish.validate_receipt(receipt, stamp, fingerprint, "核稿", expected, root=root)
+                item = receipt.get("items", {}).get(sid, {})
+                if item.get("status") not in {"硬伤", "待核"}:
+                    raise ValueError("当前核稿回执没有该稿的硬伤或待核退回")
+                if receipt_path.read_bytes() != data:
+                    raise ValueError("核稿回执在处理期间发生变化")
+        provenance = {"cause": cause, "evidence_digest": digest, "alternatives_checked": alternatives.strip()}
+        if cause == "copy_review":
+            provenance.update(fingerprint=request.get("fingerprint"), receipt_sha256=request.get("receipt_sha256"))
+        return lineup_recovery.withdraw(root, stamp, sid, reason.strip(), expected_digest=digest,
+                                        precondition=check, provenance=provenance)
     if isinstance(request, dict) and request.get("operation") == "reserve":
         state = lineup_recovery.reserve(root, stamp, request.get("story"), request.get("draft"))
         sid = request["story"]["id"]
@@ -1586,6 +1630,10 @@ def main() -> None:
     source.add_argument("--title", default="")
     source.add_argument("--published-date", default="")
     source.set_defaults(func=cmd_source)
+
+    source_status = sub.add_parser("source-status", help="只读核对当前入选事实的原件覆盖及来源检查状态")
+    source_status.add_argument("--date", required=True)
+    source_status.set_defaults(func=cmd_source_status)
 
     mats = sub.add_parser("materials", help="列出素材路径，不含正文")
     mats.add_argument("--date", default=None)

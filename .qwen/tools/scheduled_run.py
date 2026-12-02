@@ -27,9 +27,12 @@ import page_work
 
 ROOT = Path(__file__).resolve().parents[2]
 CHINA_TIME = timezone(timedelta(hours=8))
-REQUIRED_TOOLS = {"plan", "writer_status", "select", "copy_lineup", "pack", "put", "compose", "prepare", "review", "review_inputs"}
+REQUIRED_TOOLS = {"plan", "writer_status", "select", "copy_lineup", "pack", "put", "compose", "prepare", "review", "review_inputs", "source_status"}
 TRANSIENT_TYPE = {"NetworkError", "APIConnectionError", "APIConnectionTimeoutError", "ServiceUnavailableError", "RateLimitError"}
 TRANSIENT_CODES = {"ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "EPIPE"}
+_SOURCE_THREADS: dict[tuple[str, str], threading.Thread] = {}
+_SOURCE_THREADS_LOCK = threading.Lock()
+_SOURCE_CHECKS_STARTED: set[tuple[str, str]] = set()
 
 
 class FailedRun(Exception):
@@ -37,6 +40,10 @@ class FailedRun(Exception):
         super().__init__(message)
         self.retryable = retryable
         self.process_exit = process_exit
+
+
+class ActiveToolDeferred(FailedRun):
+    """The coordinator ended, but an already-dispatched MCP operation remains alive."""
 
 
 def now() -> datetime:
@@ -163,15 +170,74 @@ def edition_lock(stamp: str):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def _editor_events(pipe, log_path: Path, disconnected: threading.Event) -> None:
+def _editor_events(pipe, log_path: Path, disconnected: threading.Event,
+                   activity: EditorActivity | None = None) -> None:
     with log_path.open("ab") as log:
         try:
-            _read_editor_events(pipe, log, disconnected)
+            _read_editor_events(pipe, log, disconnected, activity)
         finally:
             pipe.close()
 
 
-def _read_editor_events(pipe, log, disconnected: threading.Event) -> None:
+class EditorActivity:
+    """Track Qwen tool calls so scheduler handoff waits for a completed turn."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._active: set[str] = set()
+        self._uncertain = False
+        self._turn_complete = False
+        self._version = 0
+
+    def observe(self, event: dict) -> None:
+        message = event.get("message")
+        event_type = event.get("type")
+        if not isinstance(message, dict) or event_type not in {"assistant", "user"}:
+            if event_type == "result":
+                with self._lock:
+                    self._version += 1
+                    self._turn_complete = not self._active and not self._uncertain
+            return
+        content = message.get("content")
+        if not isinstance(content, list):
+            return
+        with self._lock:
+            self._version += 1
+            if event_type == "assistant":
+                saw_tool = False
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    call_id = block.get("id")
+                    if not isinstance(call_id, str) or not call_id:
+                        self._uncertain = True
+                        continue
+                    self._active.add(call_id)
+                    saw_tool = True
+                reason = message.get("stop_reason") or event.get("stop_reason")
+                self._turn_complete = (not saw_tool and not self._active and not self._uncertain
+                                       and reason in {"end_turn", "stop_sequence"})
+            else:
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    call_id = block.get("tool_use_id")
+                    if not isinstance(call_id, str) or call_id not in self._active:
+                        self._uncertain = True
+                        continue
+                    self._active.remove(call_id)
+                self._turn_complete = False
+
+    def snapshot(self) -> tuple[bool, int]:
+        with self._lock:
+            return (not self._active and not self._uncertain and self._turn_complete, self._version)
+
+    def no_active_calls(self) -> bool:
+        with self._lock:
+            return not self._active and not self._uncertain
+
+
+def _read_editor_events(pipe, log, disconnected: threading.Event, activity: EditorActivity | None = None) -> None:
     # Tool results can contain entire screenshots. Keep diagnostics without a
     # second copy of those images, article text, or source documents on disk.
     limit = 65536
@@ -186,6 +252,10 @@ def _read_editor_events(pipe, log, disconnected: threading.Event) -> None:
             continue
         if not isinstance(event, dict):
             continue
+        if activity:
+            activity.observe(event)
+        if _desk_tool_unavailable(event):
+            disconnected.set()
         if event.get("type") == "system" and event.get("subtype") == "init":
             servers = event.get("mcp_servers", [])
             desk = next((s for s in servers if isinstance(s, dict) and s.get("name") == "desk"), {})
@@ -203,9 +273,56 @@ def _read_editor_events(pipe, log, disconnected: threading.Event) -> None:
             log.flush()
 
 
+def _desk_tool_unavailable(event: dict) -> bool:
+    """Recognize stale desk approval/connection errors without saving tool text."""
+    if event.get("type") != "user":
+        return False
+    message = event.get("message")
+    blocks = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(blocks, list):
+        return False
+
+    chunks: list[str] = []
+    saw_tool_result = False
+
+    def collect(value, depth: int = 0) -> None:
+        if depth > 5 or len(chunks) >= 32:
+            return
+        if isinstance(value, str):
+            chunks.append(value[:4096])
+        elif isinstance(value, list):
+            for child in value:
+                collect(child, depth + 1)
+        elif isinstance(value, dict):
+            for key in ("text", "content", "message", "error", "details"):
+                if key in value:
+                    collect(value[key], depth + 1)
+
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "tool_result":
+            continue
+        saw_tool_result = True
+        collect(block.get("content"))
+        collect(block.get("message"))
+        collect(block.get("error"))
+    if not saw_tool_result:
+        return False
+    text = " ".join(chunks).casefold()
+    if "desk" not in text or not any(marker in text for marker in ("mcp", "server", "tool")):
+        return False
+    approval = "awaiting approval" in text or ("approval" in text and "not loaded" in text)
+    unloaded = "tools are not loaded" in text or "tools not loaded" in text or "tools have not been loaded" in text
+    closed = "connection closed" in text or "connection is closed" in text or "server connection closed" in text
+    return approval or unloaded or (closed and "connection" in text)
+
+
 def command(argv: list[str], journal: Journal, name: str, timeout: float,
             progress: Callable[[], None] | None = None, *, editor_stream: bool = False,
-            completed: Callable[[], bool] | None = None, completion_grace: float = 5) -> tuple[int, Path, Path]:
+            completed: Callable[[], bool] | None = None, completion_grace: float = 5,
+            handoff: Callable[[], bool] | None = None, handoff_after: float | None = None,
+            handoff_drain: float = 0, handoff_deadline: float | None = None,
+            handoff_state: dict | None = None,
+            preserve_on_timeout: Callable[[], bool] | None = None) -> tuple[int, Path, Path]:
     stdout = journal.path / f"{name}.stdout.log"
     stderr = journal.path / f"{name}.stderr.log"
     with stdout.open("wb") as out, stderr.open("wb") as err:
@@ -214,10 +331,13 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
                                  creationflags=subprocess.CREATE_NO_WINDOW)
         reader = None
         disconnected = threading.Event()
+        activity = EditorActivity() if editor_stream and handoff else None
         if editor_stream:
-            reader = threading.Thread(target=_editor_events, args=(child.stdout, stdout, disconnected), daemon=True)
+            reader = threading.Thread(target=_editor_events, args=(child.stdout, stdout, disconnected, activity), daemon=True)
             reader.start()
         completed_early = False
+        preserve_active_tool = False
+        preserve_writer_process = False
 
         def stop_child() -> None:
             if child.poll() is None:
@@ -229,42 +349,90 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
                 child.wait(timeout=10)
 
         try:
-            deadline = time.monotonic() + timeout
+            started = time.monotonic()
+            deadline = started + timeout
+            drain_deadline = deadline + max(0, handoff_drain if editor_stream and handoff else 0)
+            if handoff_deadline is not None:
+                drain_deadline = min(drain_deadline, handoff_deadline)
             next_progress = time.monotonic() + 60
             completion_at = None
+            completion_version = None
+            handoff_requested = False
+
+            def request_handoff(reason: str) -> None:
+                nonlocal handoff_requested
+                if not handoff_requested:
+                    handoff_requested = True
+                    if handoff_state is not None:
+                        handoff_state.update(requested=True, reason=reason)
+
             while True:
                 if disconnected.is_set():
-                    raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
-                remaining = max(0, deadline - time.monotonic())
+                    safe_to_reconnect = not activity or activity.no_active_calls()
+                    if safe_to_reconnect:
+                        raise FailedRun("Qwen 当前项目 desk 工具不可用或连接已关闭；结束本轮并重新核对 desk 状态", retryable=True)
+                current_time = time.monotonic()
+                if handoff_after is not None and current_time - started >= handoff_after:
+                    request_handoff("session_budget")
+                if handoff and handoff():
+                    request_handoff((handoff_state or {}).get("reason") or "state_changed")
+                if current_time >= deadline:
+                    request_handoff("wake_budget")
+                if handoff_requested and activity:
+                    safe, version = activity.snapshot()
+                    if safe:
+                        if completion_at is None or completion_version != version:
+                            completion_at = current_time
+                            completion_version = version
+                        elif current_time - completion_at >= completion_grace:
+                            stop_child()
+                            completed_early = True
+                            if handoff_state is not None:
+                                handoff_state["completed"] = True
+                            break
+                    else:
+                        completion_at = None
+                        completion_version = None
+                elif completed and completed():
+                    if completion_at is None:
+                        completion_at = current_time
+                    if current_time - completion_at >= completion_grace:
+                        stop_child()
+                        completed_early = True
+                        break
+                if current_time >= drain_deadline:
+                    if activity and not activity.no_active_calls():
+                        preserve_active_tool = True
+                        raise ActiveToolDeferred("编辑时段已结束；在途 desk 操作仍在运行，已保留服务进程与锁，待其完成后再接续")
+                    if preserve_on_timeout and preserve_on_timeout():
+                        preserve_writer_process = True
+                        raise ActiveToolDeferred("写稿/修订进程仍持有锁；保留原进程及事务，待其完成后再接续")
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                remaining = max(0, drain_deadline - current_time)
                 try:
                     interval = 2 if editor_stream or completed else 60
                     child.wait(timeout=min(interval, remaining) if progress or editor_stream or completed else remaining)
                     break
                 except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
-                        raise
-                    if completed:
-                        if completed():
-                            if completion_at is None:
-                                completion_at = time.monotonic()
-                            if time.monotonic() - completion_at >= completion_grace:
-                                stop_child()
-                                completed_early = True
-                                break
-                        else:
-                            completion_at = None
                     if progress and time.monotonic() >= next_progress:
                         progress()
                         next_progress = time.monotonic() + 60
         except BaseException:
-            stop_child()
+            if preserve_active_tool:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+            elif preserve_writer_process:
+                pass
+            else:
+                stop_child()
             raise
         finally:
             if reader:
                 # A grandchild may inherit stdout after the immediate child exits.
                 # Never wait indefinitely for that unrelated handle to close.
                 reader.join(timeout=5)
-                if reader.is_alive():
+                if reader.is_alive() and not preserve_active_tool:
                     raise FailedRun("采编输出管道未关闭，已保留诊断并中断本轮", retryable=True)
         if disconnected.is_set():
             raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
@@ -379,16 +547,17 @@ def preflight(args, journal: Journal, attempt: int, *, needs_writer: bool = True
         raise FailedRun("Qwen CLI 启动失败", process_exit=code)
     journal.record("mcp")
     mcp_check(journal, attempt)
-    if not needs_writer:
-        return
-    # The Python server may pass its handshake while the actual CLI still
-    # reports this project's server as pending approval.
+    # Check the running Qwen CLI's project-specific server state even when
+    # writing is unavailable; its own registry may still need approval.
     listing = subprocess.run([args.node, args.qwen_cli, "mcp", "list"], cwd=ROOT, capture_output=True,
                              timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
                              env={**os.environ, "NO_COLOR": "1"})
     plain = re.sub(r"\x1b\[[0-9;]*m", "", listing.stdout.decode("utf-8", errors="replace"))
     if listing.returncode or not re.search(r"(?m)^[^:\r\n]{0,8}\bdesk:[^\r\n]* - Connected\s*$", plain):
         raise FailedRun("Qwen 尚未连接此项目的 desk；部署时核对服务配置和项目专属授权")
+    journal.record("mcp", qwen_desk="connected")
+    if not needs_writer:
+        return
     journal.record("mcp", qwen_desk="connected")
     journal.record("writer")
     probe = "import api,json; print(json.dumps(api.preflight(), ensure_ascii=False))"
@@ -475,14 +644,164 @@ def record_desk_progress(journal: Journal, stamp: str) -> None:
         journal.record(journal.data["stage"], saved=saved)
 
 
+def _stable_json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def selected_evidence_signature(stamp: str, root: Path = ROOT) -> str:
+    path = root / "desk" / "证据" / f"{stamp}.json"
+    if not path.is_file():
+        return ""
+    document = edition._read_evidence_document(root, stamp)
+    stories = edition._validate_evidence(stamp, document, allow_open=True)
+    rows = [(sid, edition.story_digest(story)) for sid, story in sorted(stories.items())]
+    return hashlib.sha256(_stable_json(rows).encode("utf-8")).hexdigest()
+
+
+def _latest_source_run(stamp: str, root: Path = ROOT) -> tuple[Path, dict]:
+    paths = [item for item in (root / "schedule" / stamp).glob("*source_check*/run.json") if item.is_file()]
+    if not paths:
+        return Path(), {}
+    path = Path()
+    try:
+        path = max(paths, key=lambda item: item.stat().st_mtime_ns)
+        row = json.loads(path.read_text(encoding="utf-8-sig"))
+        return path, row if isinstance(row, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return path, {}
+
+
+def _source_report_current(stamp: str, root: Path = ROOT) -> dict | None:
+    signature = selected_evidence_signature(stamp, root)
+    if not signature:
+        return None
+    path, run = _latest_source_run(stamp, root)
+    if (not path.is_file() or run.get("selected_signature") != signature
+            or run.get("selected_signature_after", signature) != signature
+            or run.get("stage") != "complete" or run.get("status") not in {"succeeded", "deferred"}):
+        return None
+    try:
+        import source_archive
+        return source_archive.evidence_report(root, stamp)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _actionable_source_rows(report: dict | None) -> list[dict]:
+    if not report or report.get("complete") is not True:
+        return []
+    result = []
+    for story in report.get("stories", []):
+        facts = [fact for fact in story.get("facts", []) if fact.get("status") == "missing"]
+        if not facts:
+            continue
+        result.append({"id": story.get("id"), "evidence_digest": story.get("evidence_digest"),
+                       "facts": [fact.get("number") for fact in facts]})
+    return result
+
+
+def editorial_progress(stamp: str, root: Path = ROOT) -> str:
+    """Hash only persisted, checkable editorial progress; ignore transient logs and cache churn."""
+    progress: dict = {"selected": [], "lineup": {}, "originals": [], "drafts": [], "artifacts": []}
+    evidence_path = root / "desk" / "证据" / f"{stamp}.json"
+    if evidence_path.is_file():
+        try:
+            document = edition._read_evidence_document(root, stamp)
+            stories = edition._validate_evidence(stamp, document, allow_open=True)
+            state = edition._recovery_state(document)
+            progress["selected"] = [(sid, edition.story_digest(story)) for sid, story in sorted(stories.items())]
+            progress["lineup"] = {
+                "open_slots": sorted(state["open_slots"], key=lambda row: _stable_json(row)),
+                "withdrawn": sorted((sid, row.get("replacement_id", ""), row.get("reason", ""))
+                                     for sid, row in state["withdrawn"].items()),
+                "reserves": sorted((sid, edition.story_digest(row.get("story", {})), bool(row.get("draft")))
+                                   for sid, row in state["reserves"].items()),
+                "declined": sorted((sid, edition.story_digest(row.get("story", {})), row.get("reason", ""))
+                                    for sid, row in state["declined_reserves"].items()),
+            }
+            import copywrite
+            drafts = copywrite._packed_items(root, stamp, stories)
+            draft_rows = []
+            for row in drafts:
+                path = root / row["path"]
+                try:
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                except OSError:
+                    digest = ""
+                draft_rows.append((row.get("id"), digest, row.get("chars")))
+            progress["drafts"] = sorted(draft_rows)
+        except (OSError, ValueError, KeyError, TypeError):
+            try:
+                progress["selected_file_sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            except OSError:
+                pass
+    try:
+        import source_archive
+        materials = source_archive.read(root, stamp).get("materials", [])
+        progress["originals"] = sorted((row.get("url"), row.get("snapshot", {}).get("sha256"),
+                                         row.get("snapshot", {}).get("body_sha256"))
+                                        for row in materials if source_archive._valid_snapshot(root, row))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    report = _source_report_current(stamp, root)
+    if report:
+        progress["source_report"] = [(story.get("id"), story.get("status"),
+                                      [(fact.get("number"), fact.get("status")) for fact in story.get("facts", [])])
+                                     for story in report.get("stories", [])]
+    for folder in (root / "desk" / "版式", root / "desk" / "版面" / stamp):
+        if folder.is_dir():
+            for path in folder.glob("*.json"):
+                if path.is_file() and not path.name.endswith(".预排.json"):
+                    try:
+                        progress["artifacts"].append((path.relative_to(root).as_posix(),
+                                                      hashlib.sha256(path.read_bytes()).hexdigest()))
+                    except OSError:
+                        continue
+    progress["artifacts"].sort()
+    return hashlib.sha256(_stable_json(progress).encode("utf-8")).hexdigest()
+
+
+def start_saved_source_check(stamp: str) -> None:
+    try:
+        signature = selected_evidence_signature(stamp)
+        if not signature:
+            return
+        _, run = _latest_source_run(stamp)
+        if run.get("selected_signature") == signature:
+            if run.get("stage") == "complete":
+                if _source_report_current(stamp):
+                    return
+            else:
+                try:
+                    updated = datetime.fromisoformat(run.get("updated_at", ""))
+                    if (now() - updated).total_seconds() < 240:
+                        return
+                except (TypeError, ValueError):
+                    return
+        key = (stamp, signature)
+        with _SOURCE_THREADS_LOCK:
+            if key in _SOURCE_CHECKS_STARTED:
+                return
+            thread = _SOURCE_THREADS.get(key)
+            if thread and thread.is_alive():
+                return
+            _SOURCE_CHECKS_STARTED.add(key)
+            thread = threading.Thread(target=verify_saved_sources, args=(stamp, signature), daemon=True)
+            _SOURCE_THREADS[key] = thread
+            thread.start()
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+
+
 def editorial_inputs(stamp: str) -> dict[str, str]:
     """Snapshot usable intermediate inputs, excluding generated proofs and caches."""
     desk = ROOT / "desk"
-    paths = [desk / "证据" / f"{stamp}.json", desk / "版式" / f"{stamp}.json",
+    paths = [desk / "证据" / f"{stamp}.json", desk / "素材" / stamp / "资料.json", desk / "版式" / f"{stamp}.json",
              desk / "版式" / f"{stamp}.css"]
     paths.extend(desk / "版面" / stamp / (name + ".json") for name in ("核稿", "核图", "终审"))
     for folder, pattern in ((desk / "稿件" / stamp, "*.md"),
                             (desk / "素材" / stamp, "**/*.md"),
+                            (desk / "素材" / stamp / "原件", "**/*"),
                             (ROOT / "img" / stamp, "**/*")):
         paths.extend(folder.glob(pattern))
     return {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -491,34 +810,61 @@ def editorial_inputs(stamp: str) -> dict[str, str]:
 
 def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float) -> tuple[dict, str, str]:
     """Use the first failing production check to route the next editorial turn."""
+    transaction = ROOT / "schedule" / stamp / "revision" / "transaction.json"
+    if transaction.is_file():
+        import revision
+        recovered = revision.recover(ROOT, stamp)
+        if recovered.get("code") == "copy_in_progress":
+            return {}, "copy_busy", "修订或写稿仍在进行，保留其事务并等待完成后重查。"
+        if recovered.get("ok") is not True:
+            raise FailedRun("修订事务恢复未完成，保留现有记录后再检查")
+        journal.record("candidate_recovery", revision_recovery=recovered)
+    import copywrite
+    with copywrite._copy_lock(ROOT, stamp) as acquired:
+        if not acquired:
+            return {}, "copy_busy", "当前写稿工位仍持有锁；保留已落盘状态，等待原工位结束后重查。"
     result = publish.final_status(ROOT, stamp)
     if result.get("ok"):
         return result, "delivery", ""
     if not (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
         return {}, "select", "从本期已归档资料选题、核实原件，保存入选证据表。"
-    import copywrite
     try:
         packed = copywrite.pack(ROOT, stamp)
     except (OSError, ValueError) as exc:
         return {}, "select", f"本期证据或稿件无法读取：{exc}。核对已存原件并修正对应记录后复验。"
     recovery = lineup_recovery.status(ROOT, stamp)
+    plan = None
     if recovery["open_slots"]:
         recovery = lineup_recovery.reconcile(ROOT, stamp)
         if recovery["open_slots"]:
             plan = page_work.save(ROOT, stamp, packed, recovery)
-            return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "全刊现缺字数": plan["issue_shortfall"],
-                                             "各空位建议约稿字数": plan["suggested_target_chars"],
-                                             "约稿角色与采访线": plan["budget_advice"]["slots"],
-                                             "逐版待办": plan["budget_advice"]["actions"],
-                                             "可预排稿": plan["path"]}, ensure_ascii=False)
         packed = copywrite.pack(ROOT, stamp)
+    source_report = _source_report_current(stamp)
+    source_rows = _actionable_source_rows(source_report)
+    if source_rows:
+        detail = {"对应当前入选证据的来源状态": source_rows,
+                  "来源检查已完成": bool(source_report and source_report.get("complete")),
+                  "当前空位": recovery.get("open_slots", []),
+                  "预排建议": ({"路径": plan["path"], "字数缺口": plan["issue_shortfall"],
+                               "角色与采访线": plan["budget_advice"]["slots"],
+                               "原线版位阻碍": plan["budget_advice"].get("original_line_blockers", []),
+                               "逐版待办": plan["budget_advice"]["actions"]} if plan else None)}
+        return {}, "source_repair", json.dumps(detail, ensure_ascii=False)
+    if recovery["open_slots"]:
+        return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "全刊现缺字数": plan["issue_shortfall"],
+                                         "各空位建议约稿字数": plan["suggested_target_chars"],
+                                         "约稿角色与采访线": plan["budget_advice"]["slots"],
+                                         "原线版位阻碍": plan["budget_advice"].get("original_line_blockers", []),
+                                         "逐版待办": plan["budget_advice"]["actions"],
+                                         "可预排稿": plan["path"]}, ensure_ascii=False)
     quality = packed.get("quality", {})
     if quality.get("ok") is not True:
         summary = {key: quality.get(key) for key in ("errors", "pending_ids", "action")}
         return {}, "copy", "按 pack 的缺口仅处理对应稿件，补证或换题后复验。\n" + json.dumps(summary, ensure_ascii=False)
     pagination = page_work.plan(ROOT, stamp, packed)
     if not pagination["ok"]:
-        return {}, "rebudget", "\n".join(pagination["actions"])
+        return {}, "rebudget", json.dumps({"actions": pagination["actions"],
+                                            "revision_plan": pagination.get("revision_plan")}, ensure_ascii=False)
     if not (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
         return {}, "makeup", "pack.pagination.pages 给出按实际稿量验算的各版组合；编排工位安排合格配图，提交 pages 与 figures 后复验。"
     try:
@@ -537,6 +883,25 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
         context = publish.receipt_context(ROOT, stamp)
     fingerprint, stories, _, figures = context
     folder = ROOT / "desk" / "版面" / stamp
+    receipt_path = folder / "核稿.json"
+    try:
+        receipt_data = receipt_path.read_bytes()
+        receipt_record = json.loads(receipt_data.decode("utf-8-sig"))
+        publish.validate_receipt(receipt_record, stamp, fingerprint, "核稿", stories, root=ROOT)
+        rejected = [{"id": sid, "status": item["status"], "basis": item.get("basis", "")}
+                    for sid, item in receipt_record["items"].items()
+                    if item.get("status") in {"硬伤", "待核"}]
+        if rejected:
+            story_map = edition.load_evidence(ROOT, stamp)
+            digest_rows = [{**item, "evidence_digest": edition.story_digest(story_map[item["id"]])}
+                           for item in rejected if item["id"] in story_map]
+            if digest_rows:
+                return {}, "source_repair", json.dumps({"核稿具体退回": digest_rows,
+                    "当前候选指纹": fingerprint,
+                    "核稿回执 SHA-256": hashlib.sha256(receipt_data).hexdigest(),
+                    "修复顺序": "按退回依据先核对原件并定向修订；确实无法支持时才按 copy_review 有据撤稿，随后补入合格备选。"}, ensure_ascii=False)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
     repairs = {}
     for kind, ids in (("核稿", stories), ("核图", figures)):
         try:
@@ -557,7 +922,8 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
     return {}, "signoff", "由相应独立工位打开本版原件或校样并逐项复验：" + json.dumps(repairs, ensure_ascii=False)
 
 
-def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline: float) -> tuple[dict, str, str]:
+def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline: float,
+                 hard_deadline: float | None = None) -> tuple[dict, str, str]:
     """Drain the writer's persisted one-story queue before asking for editorial decisions."""
     step = 0
     handoff = ROOT / "schedule" / stamp / "写稿返工.json"
@@ -565,8 +931,10 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
         step += 1
         journal.record("copy", copy_step=step)
         _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy", "--date", stamp, "--materials"],
-                            journal, f"copy-{attempt}-{turn}-{step}", deadline - time.monotonic(),
-                            progress=lambda: record_desk_progress(journal, stamp))
+                            journal, f"copy-{attempt}-{turn}-{step}",
+                            min(3600, max(1, (hard_deadline or deadline) - time.monotonic())),
+                            progress=lambda: record_desk_progress(journal, stamp),
+                            preserve_on_timeout=lambda: _copy_lock_busy(stamp))
         result = last_record(out)
         quality = result.get("quality", {})
         journal.record("copy", body_chars=quality.get("body_chars"), pending_ids=result.get("pending_ids", []))
@@ -597,7 +965,8 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
     raise FailedRun("本轮写稿时间已用尽，下次从已保存的稿件和证据继续")
 
 
-def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
+def work_other_desks(stamp: str, deadline: float, stop: threading.Event,
+                     hard_deadline: float | None = None):
     """Proceed with unaffected assignments while the editor fills an open slot."""
     import api
     import copywrite
@@ -619,7 +988,8 @@ def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
             if reserve_id:
                 _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy",
                                      "--date", stamp, "--reserve-id", reserve_id], journal,
-                                    f"reserve-{step}", min(900, deadline - time.monotonic()))
+                                    f"reserve-{step}", min(3600, max(1, (hard_deadline or deadline) - time.monotonic())),
+                                    preserve_on_timeout=lambda: _copy_lock_busy(stamp))
                 result = last_record(out)
                 if result.get("code") == "copy_in_progress":
                     stop.wait(5)
@@ -629,7 +999,8 @@ def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
                         failed_reserves.append(reserve_id)
                 continue
             _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy", "--materials", "--date", stamp],
-                                journal, f"copy-{step}", min(900, deadline - time.monotonic()))
+                                journal, f"copy-{step}", min(3600, max(1, (hard_deadline or deadline) - time.monotonic())),
+                                preserve_on_timeout=lambda: _copy_lock_busy(stamp))
             result = last_record(out)
             if result.get("code") == "copy_in_progress":
                 stop.wait(5)
@@ -663,13 +1034,15 @@ def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
         journal.record("other_desks", "deferred", error=str(exc))
 
 
-def verify_saved_sources(stamp: str):
+def verify_saved_sources(stamp: str, selected_signature: str | None = None):
     journal = Journal(stamp, "source_check")
     deadline = time.monotonic() + 180
     offset = 0
+    result = {}
     try:
         for batch in range(1, 26):
-            journal.record("sources", batch=batch)
+            journal.record("sources", batch=batch, selected_signature=selected_signature or
+                           selected_evidence_signature(stamp))
             _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "source",
                                  "--date", stamp, "--selected", "--offset", str(offset)],
                                 journal, f"selected-{batch}", max(1, deadline - time.monotonic()))
@@ -682,21 +1055,125 @@ def verify_saved_sources(stamp: str):
         journal.record("complete", "succeeded" if result.get("complete") else "deferred")
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         journal.record("sources", "deferred", error=str(exc))
+    finally:
+        try:
+            journal.record(journal.data.get("stage", "sources"), journal.data.get("status", "running"),
+                           selected_signature=selected_signature or journal.data.get("selected_signature"),
+                           selected_signature_after=selected_evidence_signature(stamp))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
 
 
-def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
+def _open_slot_signature(stamp: str) -> str:
+    state = lineup_recovery.status(ROOT, stamp)
+    slots = sorted(state.get("open_slots", []), key=lambda row: _stable_json(row))
+    return _stable_json(slots)
+
+
+def _completed_source_identity(stamp: str) -> tuple[str, str] | None:
+    signature = selected_evidence_signature(stamp)
+    path, run = _latest_source_run(stamp)
+    if (not signature or not path.is_file() or run.get("stage") != "complete"
+            or run.get("status") not in {"succeeded", "deferred"}
+            or run.get("selected_signature") != signature
+            or run.get("selected_signature_after", signature) != signature):
+        return None
+    return path.name, signature
+
+
+def _copy_lock_busy(stamp: str) -> bool:
+    import copywrite
+    with copywrite._copy_lock(ROOT, stamp) as acquired:
+        return not acquired
+
+
+def _wait_for_copy_idle(journal: Journal, stamp: str, attempt: int, deadline: float,
+                        hard_deadline: float,
+                        result: dict, stage: str, reason: str) -> tuple[dict, str, str]:
+    while stage == "copy_busy" and hard_deadline - time.monotonic() >= 70:
+        threading.Event().wait(min(5, max(0, hard_deadline - time.monotonic() - 70)))
+        result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+    if stage == "copy_busy":
+        raise ActiveToolDeferred("后台修订或写稿仍持有锁；已保留事务和成稿，待下次安全接续")
+    return result, stage, reason
+
+
+def _pure_shortening_plan(reason: str) -> tuple[dict, str] | None:
+    try:
+        detail = json.loads(reason)
+        plan = detail.get("revision_plan") if isinstance(detail, dict) else None
+        revisions = plan.get("revisions") if isinstance(plan, dict) else None
+        if (not isinstance(revisions, list) or not revisions
+                or plan.get("revision_count") != len(revisions)):
+            return None
+        conditions = []
+        for row in revisions:
+            if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                    or not isinstance(row.get("evidence_digest"), str)
+                    or type(row.get("current_chars")) is not int
+                    or type(row.get("projected_chars")) is not int
+                    or type(row.get("min_chars")) is not int
+                    or type(row.get("max_chars")) is not int
+                    or row["projected_chars"] >= row["current_chars"]
+                    or row["max_chars"] >= row["current_chars"]
+                    or not 0 <= row["min_chars"] <= row["max_chars"] <= 2800):
+                return None
+            conditions.append({key: row[key] for key in
+                               ("id", "evidence_digest", "min_chars", "max_chars", "projected_chars")})
+        condition = hashlib.sha256(_stable_json(conditions).encode("utf-8")).hexdigest()
+        return plan, condition
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def _fit_layout_stalls(stamp: str) -> set[str]:
+    stalled = set()
+    for path in (ROOT / "schedule" / stamp).glob("*/run.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            if record.get("mode") == "candidate":
+                rows = record.get("fit_layout_stalled_conditions", [])
+                if isinstance(rows, list):
+                    stalled.update(row for row in rows if isinstance(row, str))
+        except (OSError, ValueError, TypeError):
+            continue
+    return stalled
+
+
+def _claim_editorial_state(attempts: dict, stage: str, reason: str, progress: str) -> bool | None:
+    """Allow at most two requests for an unchanged blocker; None means stop."""
+    key = (stage, reason, progress)
+    prior = attempts.get(key, 0)
+    if prior >= 2:
+        return None
+    attempts[key] = prior + 1
+    return prior == 1
+
+
+def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
+              hard_deadline: float | None = None) -> dict:
+    hard_deadline = hard_deadline or deadline
     result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+    if result.get("ok"):
+        return {"outcome": "reused", "fingerprint": result["fingerprint"], "index": result["index"]}
+    result, stage, reason = _wait_for_copy_idle(journal, stamp, attempt, deadline, hard_deadline,
+                                                 result, stage, reason)
     if result.get("ok"):
         return {"outcome": "reused", "fingerprint": result["fingerprint"], "index": result["index"]}
     # A writer outage has a separate recovery path. It cannot invalidate
     # selection, image work or a review of drafts already on disk.
+    start_saved_source_check(stamp)
     preflight(args, journal, attempt, needs_writer=False)
-    if attempt == 1 and (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
-        threading.Thread(target=verify_saved_sources, args=(stamp,)).start()
     if stage == "copy":
-        result, stage, reason = advance_copy(journal, stamp, attempt, 0, deadline)
+        result, stage, reason = advance_copy(journal, stamp, attempt, 0, deadline, hard_deadline)
         if result.get("ok"):
             return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+    result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+    result, stage, reason = _wait_for_copy_idle(journal, stamp, attempt, deadline, hard_deadline,
+                                                 result, stage, reason)
+    if result.get("ok"):
+        return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+    start_saved_source_check(stamp)
     brief = (ROOT / "weekly_prompt.txt").read_text(encoding="utf-8")
     pending = pending_path(stamp, "candidate")
     previous_action = ""
@@ -709,16 +1186,97 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
     # A changed draft, image or receipt can open another specific repair in the
     # same wake. An unchanged blocker gets one alternate route, then a checkpoint.
     attempts_by_state = {}
+    fit_layout_attempts: dict[str, int] = {}
+    fit_layout_stalled = _fit_layout_stalls(stamp)
     turn = 0
-    while deadline - time.monotonic() >= 70:
+    while deadline - time.monotonic() >= 210:
+        shrink_plan = _pure_shortening_plan(reason) if stage == "rebudget" else None
+        if shrink_plan:
+            fit_plan, fit_condition = shrink_plan
+            used = fit_layout_attempts.get(fit_condition, 0)
+            if fit_condition not in fit_layout_stalled and used < 2:
+                remaining = int(deadline - time.monotonic())
+                journal.record("fit_layout", fit_layout_condition=fit_condition,
+                               fit_layout_story_ids=[row["id"] for row in fit_plan["revisions"]],
+                               fit_layout_attempt=used + 1)
+                fit_error = None
+                try:
+                    _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "fit-layout",
+                                         "--date", stamp], journal,
+                                        f"fit-layout-{attempt}-{used + 1}",
+                                        min(3600, max(1, hard_deadline - time.monotonic())),
+                                        progress=lambda: record_desk_progress(journal, stamp),
+                                        preserve_on_timeout=lambda: _copy_lock_busy(stamp))
+                    fit_result = last_record(out)
+                except subprocess.TimeoutExpired as exc:
+                    fit_error = str(exc)
+                    fit_result = {"ok": False, "code": "fit_layout_timeout", "error": fit_error}
+                if fit_result.get("code") in {"copy_in_progress", "copy_busy"}:
+                    journal.record("fit_layout", fit_layout_busy=True,
+                                   fit_layout_condition=fit_condition)
+                    threading.Event().wait(min(30, max(0, deadline - time.monotonic() - 70)))
+                    result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+                    result, stage, reason = _wait_for_copy_idle(journal, stamp, attempt, deadline,
+                                                                 hard_deadline, result, stage, reason)
+                    if result.get("ok"):
+                        return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"],
+                                "index": result["index"]}
+                    continue
+                fit_layout_attempts[fit_condition] = used + 1
+                expected = fit_plan["revisions"][0]
+                matches = (fit_result.get("id") == expected["id"]
+                           and fit_result.get("evidence_digest") == expected["evidence_digest"]
+                           and fit_result.get("min_chars") == expected["min_chars"]
+                           and fit_result.get("max_chars") == expected["max_chars"])
+                journal.record("fit_layout", fit_layout_code=fit_result.get("code"),
+                               fit_layout_ok=fit_result.get("ok"), fit_layout_id=fit_result.get("id"),
+                               fit_layout_matches_plan=matches, fit_layout_error=str(fit_result.get("error", ""))[:300])
+                result, checked_stage, checked_reason = candidate_check(journal, stamp, attempt, deadline)
+                result, checked_stage, checked_reason = _wait_for_copy_idle(journal, stamp, attempt, deadline,
+                                                                             hard_deadline, result, checked_stage,
+                                                                             checked_reason)
+                if result.get("ok"):
+                    return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"],
+                            "index": result["index"]}
+                if fit_result.get("code") == "revised" and fit_result.get("ok") is True:
+                    stage, reason = checked_stage, checked_reason
+                    if not matches:
+                        fit_layout_stalled.add(fit_condition)
+                        journal.record("fit_layout", fit_layout_stalled_conditions=sorted(fit_layout_stalled))
+                        reason = json.dumps({"revised_story": fit_result, "revision_plan": fit_plan,
+                                             "error": "正式修订结果与本次数值计划不一致，已重验本期；交编辑核对后再处理。"},
+                                            ensure_ascii=False)
+                    start_saved_source_check(stamp)
+                    continue
+                fit_layout_stalled.add(fit_condition)
+                journal.record("fit_layout", fit_layout_stalled_conditions=sorted(fit_layout_stalled))
+                if fit_result.get("code") == "source_needed":
+                    stage = "source_repair"
+                else:
+                    stage = checked_stage if checked_stage not in {"rebudget", "source_repair"} else "rebudget"
+                reason = json.dumps({"revision_plan": fit_plan, "fit_layout_result": fit_result,
+                                     "after_check": checked_reason,
+                                     "same_condition_attempts": fit_layout_attempts[fit_condition],
+                                     "instructions": "自动定向修订未能完成；由采访或版面编辑核对证据或重新预算，不能重复执行同条件修订。"},
+                                    ensure_ascii=False)
+                continue
+            if used >= 2:
+                fit_layout_stalled.add(fit_condition)
+                journal.record("fit_layout", fit_layout_stalled_conditions=sorted(fit_layout_stalled))
+                reason = json.dumps({"revision_plan": fit_plan,
+                                     "same_condition_attempts": used,
+                                     "instructions": "该数值条件已达正式修订上限，交版面编辑重新核验或调整方案；不要重复自动修订。"},
+                                    ensure_ascii=False)
+            elif fit_condition in fit_layout_stalled:
+                reason = json.dumps({"revision_plan": fit_plan,
+                                     "instructions": "该数值条件此前已因待补证、无可行投影或写手故障停止自动修订；由采访或版面编辑处理，不重复调用。"},
+                                    ensure_ascii=False)
         turn += 1
-        inputs = tuple(sorted(editorial_inputs(stamp).items()))
-        state = (stage, reason, inputs)
-        prior = attempts_by_state.get(state, 0)
-        if prior >= 2:
+        progress_before = editorial_progress(stamp)
+        state = (stage, reason, progress_before)
+        alternate = _claim_editorial_state(attempts_by_state, stage, reason, progress_before)
+        if alternate is None:
             raise FailedRun(f"{stage} 两条处理路径均未解决同一问题：{reason}")
-        alternate = prior == 1
-        attempts_by_state[state] = prior + 1
         action = ("上一次同一问题未取得进展，改用处理策略中的替代路径。换已核来源、图片或同线选题；"
                   "若是回执退回，由相应独立工位打开原件或指定校样，补实证后复核。" if alternate else "")
         prompt = (f"刊头日期：{stamp}\n当前环节：{stage}\n本轮待办：{reason}\n{action}\n"
@@ -733,16 +1291,32 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                       "调用 mcp__desk__select(date,evidence)，evidence 是 {operation:'reserve',story:完整单篇证据} 的 JSON；"
                       "重稿证据充足时规划 target_chars 为 2500–2800；如需成稿，正式写稿服务接手，可用 "
                       "{operation:'write_reserve',id:已登记编号} 接续。有既存合格成稿时可附 draft。"
+                      "若 budget_advice.original_line_blockers 非空，按其采访线、稿件 ID 和实际缺口评估现有证据；"
+                      "证据充分且可补足时，对该 ID 调用 select 的 revise_story，传当前 evidence_digest 和保持原 ID/标题/日期/采访线的完整 story，"
+                      "min_chars、max_chars 均在 0–2800 内。修订成功后必须重新 pack、分版和全部独立审核；unchanged 不算进展。"
                       "接替一席就重新查询空位；所有空位关闭后移交排版。已退选题不得换标题或日期再投。重复选题立即换一条有独立原件的新闻。"
                       f"{action}")
+        elif stage == "source_repair":
+            prompt = (f"你是《星期时报》{stamp} 的来源与返修编辑。以下是当前刊期已核查的具体缺口：{reason}。"
+                      "先按 ID 调用 mcp__desk__source_status(date,id) 读取逐事实原件状态；missing 先尝试打开已登记链接或已留存替代原件，"
+                      "needs_review 必须打开对应留存原件核对定位和摘录，不可直接撤稿。补证后优先调用 select 的 revise_story，"
+                      "传当前 evidence_digest 和保留原 ID、标题、日期、采访线的完整 story；修订不得删改未被来源报告标记的问题事实。"
+                      "只有当前报告 complete 且稿件仍为 missing、尝试替代来源仍无支持时，才可提交 select withdraw："
+                      "{operation:'withdraw',id,evidence_digest,cause:'missing_source',reason,alternatives_checked}，后两项各至少 12 字。"
+                      "如有‘核稿具体退回’，以给出的当前候选指纹、回执 SHA-256 和证据摘要定位稿件；先按依据核对和修订，"
+                      "仍不能支持才可用 cause:'copy_review' 并附 fingerprint、receipt_sha256，说明替代核实过程。"
+                      "有开放版位时，其他工位正在并行约稿；不要重复启动同一备稿请求。修订、撤稿或补证后回到 pack、分版和独立核稿。")
         if turn == 1 and previous_action:
             prompt += f"\n上次未完成的原因：{previous_action}"
         if stage == "rebudget":
             prompt += ("\n由自动约稿编辑接手。用 pack.pagination.actions 找到缺口最小的同线组合。"
                        "有新事实则更新对应证据与篇幅，使用 copy_lineup 对该篇返工；证据不足则用本期其他已核备稿调整阵容。"
+                       "若待办注明 fit-layout 数值条件已失败、待补证或达到两轮上限，不要重放同条件；先处理新证据或重新核验整刊分版。"
                        "保留其他已成稿、快讯与独版重稿。再次 pack 得到 pagination.ok 后把 pages 移交排版工位。")
         remaining = int(deadline - time.monotonic())
-        budget = max(45, min(45 * 60, remaining - 20))
+        command_budget = min(45 * 60, max(1, remaining - 120))
+        handoff_drain = min(3600, max(0, hard_deadline - time.monotonic() - command_budget))
+        budget = max(45, int(command_budget + handoff_drain))
         journal.record("candidate" if turn == 1 else "candidate_feedback", feedback_turn=turn,
                        work_stage=stage, editorial_blocker=reason, alternate_route=alternate)
         record_desk_progress(journal, stamp)
@@ -750,44 +1324,81 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
         # stations so child requests inherit a supported output-token limit.
         stop = threading.Event()
         partner = None
-        if stage == "reserve":
-            partner = threading.Thread(target=work_other_desks, args=(stamp, deadline, stop), daemon=True)
+        try:
+            has_open_slots = bool(lineup_recovery.status(ROOT, stamp).get("open_slots"))
+        except (OSError, ValueError, KeyError, TypeError):
+            has_open_slots = False
+        if has_open_slots:
+            partner = threading.Thread(target=work_other_desks,
+                                       args=(stamp, deadline, stop, hard_deadline), daemon=True)
             partner.start()
 
-        def reserve_done() -> bool:
+        starting_slots = _open_slot_signature(stamp)
+        starting_source = _completed_source_identity(stamp)
+        handoff_signal = {}
+
+        def safe_handoff() -> bool:
             try:
-                state = lineup_recovery.status(ROOT, stamp)
-                return state.get("ok") is True and not state.get("open_slots")
+                if _open_slot_signature(stamp) != starting_slots:
+                    handoff_signal["reason"] = "open_slots_changed"
+                    return True
+                source_identity = _completed_source_identity(stamp)
+                if source_identity and source_identity != starting_source:
+                    handoff_signal["reason"] = "source_check_completed"
+                    return True
             except (OSError, ValueError, KeyError, TypeError):
                 return False
+            return False
 
+        handoff_after = 12 * 60 if stage in {"reserve", "source_repair"} else None
+        timeout_error = None
         try:
             code, out, err = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash",
                                       "-p", prompt, "--approval-mode", "auto-edit",
                                       "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "stream-json"],
-                                     journal, f"qwen-{attempt}-{turn}", min(budget, max(1, deadline - time.monotonic())),
+                                     journal, f"qwen-{attempt}-{turn}", command_budget,
                                      progress=lambda: record_desk_progress(journal, stamp), editor_stream=True,
-                                     completed=reserve_done if stage == "reserve" else None)
+                                     handoff=safe_handoff,
+                                     handoff_after=handoff_after, handoff_drain=handoff_drain,
+                                     handoff_deadline=hard_deadline,
+                                     handoff_state=handoff_signal)
         except subprocess.TimeoutExpired as exc:
-            raise FailedRun("采编阶段超过运行时限，保存进度后重试", retryable=True) from exc
+            timeout_error = exc
         finally:
             stop.set()
             if partner:
-                # A draft already being written keeps its exclusive lock and
-                # may finish; the coordinator can inspect the current issue.
-                partner.join(timeout=5)
+                partner.join(timeout=max(0, hard_deadline - time.monotonic()))
+                if partner.is_alive():
+                    raise ActiveToolDeferred("后台写稿仍在提交；保留原写手和锁，待其完成后再接续")
         record_desk_progress(journal, stamp)
+        if timeout_error:
+            if editorial_progress(stamp) == progress_before:
+                raise FailedRun("采编阶段到达本轮时限且没有可核验落盘进展；同一请求不自动重放") from timeout_error
+            result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+            result, stage, reason = _wait_for_copy_idle(journal, stamp, attempt, deadline, hard_deadline,
+                                                         result, stage, reason)
+            if result.get("ok"):
+                return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+            start_saved_source_check(stamp)
+            continue
         journal.record("candidate_review", process_exit=code, feedback_turn=turn)
-        reserve_completed = stage == "reserve" and reserve_done()
+        early_handoff = handoff_signal.get("completed") is True
+        handoff_reason = handoff_signal.get("reason", "")
         result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+        result, stage, reason = _wait_for_copy_idle(journal, stamp, attempt, deadline, hard_deadline,
+                                                     result, stage, reason)
         if stage == "copy":
-            result, stage, reason = advance_copy(journal, stamp, attempt, turn, deadline)
+            result, stage, reason = advance_copy(journal, stamp, attempt, turn, deadline, hard_deadline)
         if result.get("ok"):
             return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
-        if not reserve_completed and transient_qwen_exit(out, err):
+        if not (handoff_reason == "open_slots_changed" and not lineup_recovery.status(ROOT, stamp).get("open_slots")) and transient_qwen_exit(out, err):
             raise FailedRun(f"采编服务暂不可用，已保存 {stage} 待办：{reason}", retryable=True, process_exit=code)
-        if alternate and state == (stage, reason, tuple(sorted(editorial_inputs(stamp).items()))):
+        progress_after = editorial_progress(stamp)
+        if early_handoff and handoff_reason == "session_budget" and progress_after == progress_before:
+            raise FailedRun(f"{stage} 本轮协作时段已用尽且没有可核验进展：{reason}")
+        if alternate and state == (stage, reason, progress_after):
             raise FailedRun(f"{stage} 替代路径仍受阻：{reason}", process_exit=code)
+        start_saved_source_check(stamp)
     raise FailedRun(f"本轮时间已用尽，从 {stage} 继续：{reason}")
 
 

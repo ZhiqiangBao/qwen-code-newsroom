@@ -960,6 +960,27 @@ def cmd_select(args) -> dict:
         sid, digest = request.get("id"), request.get("evidence_digest")
         cause, reason = request.get("cause"), request.get("reason")
         alternatives = request.get("alternatives_checked")
+        if cause == "copy_preflight":
+            import revision
+            receipt_sha256 = request.get("receipt_sha256")
+            if (not isinstance(sid, str) or not edition.ID.fullmatch(sid)
+                    or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or not isinstance(receipt_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_sha256)):
+                raise ValueError("逐稿撤换须提供当前稿号、证据摘要与第二轮预审摘要")
+            proof = revision.preflight_return(root, stamp, sid, digest)
+            if not proof or not proof.get("replace") or proof.get("receipt_sha256") != receipt_sha256:
+                raise ValueError("须有原稿退单、已提交修回稿及当前独立预审确认的事实硬伤")
+            def check_preflight(document, story):
+                current = revision.preflight_return(root, stamp, sid, digest)
+                if not current or current != proof or not current.get("replace"):
+                    raise ValueError("退修链或第二轮预审已变化，请重新核对")
+            provenance = {"cause": "copy_preflight", "evidence_digest": digest,
+                          "request": proof["request"], "draft_sha256": proof["draft_sha256"],
+                          "receipt_sha256": proof["receipt_sha256"],
+                          "first_preflight": proof["first_preflight"], "second_preflight": proof["second_preflight"]}
+            reason = "修回稿经独立复审仍有事实硬伤：" + proof["second_preflight"]["basis"].strip()
+            return lineup_recovery.withdraw(root, stamp, sid, reason, expected_digest=digest,
+                                            precondition=check_preflight, provenance=provenance)
         if (not isinstance(sid, str) or not edition.ID.fullmatch(sid)
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or cause not in {"missing_source", "copy_review"}

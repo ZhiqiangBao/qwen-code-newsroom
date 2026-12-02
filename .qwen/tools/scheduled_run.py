@@ -1040,6 +1040,21 @@ def _ready_copy_review(stamp: str) -> tuple[str, str] | None:
     if unchecked:
         return "copy_preflight", json.dumps({"pending_ids": unchecked[:6]}, ensure_ascii=False)
     if pending:
+        import revision
+        for sid in pending:
+            row = rows[sid]
+            if row.get("review_status") != "硬伤" or not row.get("evidence_digest"):
+                continue
+            proof = revision.preflight_return(ROOT, stamp, sid, row["evidence_digest"])
+            if not proof:
+                continue
+            if proof.get("classification_needed"):
+                return "copy_classify", json.dumps({"id": sid}, ensure_ascii=False)
+            if proof.get("replace"):
+                return "copy_withdraw", json.dumps({"id": sid, "evidence_digest": row["evidence_digest"],
+                                                    "receipt_sha256": proof["receipt_sha256"]}, ensure_ascii=False)
+            if proof['second_preflight'].get('issue_type') == '可编辑问题':
+                return "copy_edit_review", json.dumps({"id": sid}, ensure_ascii=False)
         batch = pending[:6]
         return "copy_revision", json.dumps({"pending_ids": batch,
             "feedback": {sid: str(rows[sid].get("reason") or "")[:500] for sid in batch}}, ensure_ascii=False)
@@ -1468,6 +1483,24 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
     turn = 0
     while deadline - time.monotonic() >= 210:
         progress_before = editorial_progress(stamp)
+        if stage == "copy_withdraw":
+            try:
+                detail = json.loads(reason)
+                request = {"operation": "withdraw", "cause": "copy_preflight", **detail}
+                _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "select", "--date", stamp,
+                                     "--body", json.dumps(request, ensure_ascii=False)], journal,
+                                    f"preflight-withdraw-{attempt}-{turn + 1}", max(1, deadline - time.monotonic()))
+                withdrawn = last_record(out)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise FailedRun("逐稿撤换请求无法核验：" + str(exc)) from exc
+            journal.record("copy_withdraw", copy_withdraw_id=detail.get("id"),
+                           copy_withdraw_ok=withdrawn.get("ok"), copy_withdraw_error=withdrawn.get("error", ""))
+            if withdrawn.get("ok") is not True:
+                raise FailedRun("逐稿撤换前置条件未通过：" + str(withdrawn.get("error") or "请核查当前回执"))
+            result, stage, reason = candidate_check(journal, stamp, attempt, deadline)
+            if result.get("ok"):
+                return {"outcome": "candidate_ready", "fingerprint": result["fingerprint"], "index": result["index"]}
+            continue
         shrink_plan = _pure_shortening_plan(reason) if stage == "rebudget" else None
         if shrink_plan:
             fit_plan, projection_key = shrink_plan
@@ -1565,6 +1598,19 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                       "可确定的格式残留由文字编辑工具清理。用 put(kind='稿件预审') 保存真实回执，"
                       "写明实际正文锚点、来源定位和具体依据；有问题如实标待核或硬伤，不得编造通过。"
                       "保留其他稿件的有效回执。完成后交调度器决定下一步。")
+        elif stage == "copy_classify":
+            prompt = (f"你是《星期时报》{stamp} 的独立核稿工位。此稿在有记录的退修后再次被标硬伤：{reason}。"
+                      "只核对该稿当前预审回执、修回正文及对应已存原件，区分无据或错误事实与可编辑格式、表述问题。"
+                      "若确认该硬伤确为事实错误或证据不支持，在原回执中增加 issue_type='事实硬伤'；"
+                      "若仅为格式、标签或可编辑文体问题，增加 issue_type='可编辑问题'。"
+                      "保留原有 ID、正文哈希、证据摘要、status、依据和核稿人，使用 put(kind='稿件预审') 保存；"
+                      "证据不够时保留待核，不得猜测或把格式问题标为事实硬伤。不要修改其他稿件或回执。")
+        elif stage == "copy_edit_review":
+            prompt = (f"你是《星期时报》{stamp} 的独立净文核稿工位。只处理该稿的可编辑问题：{reason}。"
+                      "调用 review_inputs(group='drafts',id=稿号) 阅读实际净文、原稿和已存来源；"
+                      "核对确定性净文是否消除制作残留且没有掩盖事实问题，不调用写手、不改动事实。"
+                      "基于当前正文、净文及证据哈希，用 put(kind='稿件预审') 保存真实复核结果；"
+                      "若仍有无据事实须标硬伤并说明，尚不能判断须标待核，不能为清除退单而虚报通过。")
         elif stage == "copy_revision":
             prompt = (f"你是《星期时报》{stamp} 的退修协调员。只处理这些逐稿预审退回：{reason}。"
                       "先读取对应 ID 的 review_inputs(group='drafts')，保留原稿哈希和具体退回依据，"
@@ -1637,10 +1683,10 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
             has_open_slots = bool(lineup_recovery.status(ROOT, stamp).get("open_slots"))
         except (OSError, ValueError, KeyError, TypeError):
             has_open_slots = False
-        if has_open_slots or stage in {"copy_preflight", "copy_revision"}:
+        if has_open_slots or stage in {"copy_preflight", "copy_revision", "copy_classify", "copy_edit_review"}:
             partner = threading.Thread(target=work_other_desks,
                                        args=(stamp, deadline, stop, hard_deadline,
-                                             stage in {"copy_preflight", "copy_revision"}), daemon=True)
+                                             stage in {"copy_preflight", "copy_revision", "copy_classify", "copy_edit_review"}), daemon=True)
             partner.start()
 
         starting_slots = _open_slot_signature(stamp)

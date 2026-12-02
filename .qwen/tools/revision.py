@@ -162,6 +162,52 @@ def failed_revision(root: Path, stamp: str, sid: str, digest: str, *,
     return None
 
 
+def preflight_return(root: Path, stamp: str, sid: str, digest: str) -> dict | None:
+    """Find a hash-bound return followed by a new independent hard rejection.
+
+    Old ledgers without the first actual receipt cannot prove this chain and
+    are intentionally not migrated by guessing from changed hashes or logs.
+    """
+    import copy_review
+    root = Path(root).resolve()
+    _, draft, _, ledger = _paths(root, stamp, sid)
+    if not draft.is_file():
+        return None
+    current = copy_review.inputs(root, stamp, sid, include_originals=False)['drafts'][sid]
+    if (current.get('review_status') != '硬伤' or current.get('evidence_digest') != digest
+            or current.get('draft_sha256') != _hash(draft.read_bytes())):
+        return None
+    receipt_path = copy_review._record_path(root, stamp, sid)
+    data = receipt_path.read_bytes()
+    second = json.loads(data.decode('utf-8-sig'))
+    copy_review.validate(second, stamp, current)
+    for request, entry in _read_json(ledger).get('requests', {}).items():
+        if not isinstance(entry, dict):
+            continue
+        first = entry.get('first_preflight')
+        if (entry.get('status') != 'committed' or entry.get('new_digest') != digest
+                or entry.get('draft_sha256') != current['draft_sha256']
+                or not isinstance(first, dict) or entry.get('original_draft_sha256') == current['draft_sha256']
+                or first.get('status') not in {'待核', '硬伤'}):
+            continue
+        if (entry.get('first_preflight_digest') != edition.story_digest(first)
+                or entry.get('first_reader_sha256') != first.get('reader_sha256')):
+            continue
+        original = {'id': sid, 'draft_sha256': entry.get('original_draft_sha256'),
+                    'evidence_digest': entry.get('expected_digest'),
+                    'reader_sha256': entry.get('first_reader_sha256')}
+        try:
+            copy_review.validate(first, stamp, original)
+        except (ValueError, TypeError, KeyError):
+            continue
+        category = second.get('issue_type')
+        return {'request': request, 'first_preflight': first, 'second_preflight': second,
+                'receipt_sha256': _hash(data), 'draft_sha256': current['draft_sha256'],
+                'classification_needed': category not in {'事实硬伤', '可编辑问题'},
+                'replace': category == '事实硬伤'}
+    return None
+
+
 def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, *,
            min_chars: int = 0, max_chars: int = 2800) -> dict:
     """Revise one selected story, generating the draft internally and committing together.
@@ -251,7 +297,16 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                         "error": "同一证据与篇幅条件已用尽两轮修订，请补充证据或换题"}
             receipt_path = root / "desk" / "版面" / stamp / "核稿.json"
             receipt_hash = _hash(receipt_path.read_bytes()) if receipt_path.is_file() else ""
+            first_preflight = None
+            if preflight_feedback:
+                receipt_file = copy_review._record_path(root, stamp, sid)
+                candidate_receipt = json.loads(receipt_file.read_text(encoding="utf-8-sig"))
+                copy_review.validate(candidate_receipt, stamp, preflight)
+                first_preflight = candidate_receipt
             log["requests"][request] = {"attempts": attempts + 1, "status": "in_flight",
+                                        "first_preflight": first_preflight,
+                                        "first_preflight_digest": edition.story_digest(first_preflight) if first_preflight else "",
+                                        "first_reader_sha256": preflight.get("reader_sha256") if first_preflight else "",
                                         "source_status": old_row["status"],
                                         "review_receipt_sha256": receipt_hash,
                                         "request": request, "expected_digest": expected_digest,

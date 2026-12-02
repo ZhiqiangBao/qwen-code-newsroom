@@ -219,9 +219,10 @@ def _recovery_state(document: dict) -> dict:
     withdrawn = state.get("withdrawn", {})
     reserves = state.get("reserves", {})
     slots = state.get("open_slots", [])
-    if not isinstance(withdrawn, dict) or not isinstance(reserves, dict) or not isinstance(slots, list):
+    declined = state.get("declined_reserves", {})
+    if not isinstance(withdrawn, dict) or not isinstance(reserves, dict) or not isinstance(slots, list) or not isinstance(declined, dict):
         raise ValueError("撤稿及备选状态无效，请核对证据表")
-    return {"withdrawn": withdrawn, "reserves": reserves, "open_slots": slots}
+    return {"withdrawn": withdrawn, "reserves": reserves, "open_slots": slots, "declined_reserves": declined}
 
 
 def require_closed(root: Path, stamp: str) -> None:
@@ -270,7 +271,7 @@ def save_evidence(root: Path, stamp: str, raw: str) -> dict:
         state = _recovery_state(_read_evidence_document(root, stamp)) if path.is_file() else _recovery_state({})
         if state["open_slots"]:
             raise ValueError("本期仍有待接替版位；请提交 reserve 备选，不得通过 select 恢复撤稿")
-        blocked = (stories.keys() | incoming.keys()) & state["withdrawn"].keys()
+        blocked = (stories.keys() | incoming.keys()) & (state["withdrawn"].keys() | state["declined_reserves"].keys())
         if blocked:
             raise ValueError("已撤稿件不能重新入选：" + "、".join(sorted(blocked)))
         for sid, story in stories.items():
@@ -287,7 +288,7 @@ def save_evidence(root: Path, stamp: str, raw: str) -> dict:
         if stories.keys() & state["reserves"].keys():
             raise ValueError("已选稿件不能同时作为备选，请使用 reserve 接替")
         document.pop("recovery", None)
-        if state["withdrawn"] or state["reserves"]:
+        if state["withdrawn"] or state["reserves"] or state["declined_reserves"]:
             document["recovery"] = state
         _write_evidence_document(root, stamp, document)
     return {"ok": True, "path": path.relative_to(root).as_posix(), "ids": list(stories),

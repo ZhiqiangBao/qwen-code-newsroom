@@ -501,7 +501,9 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
         recovery = lineup_recovery.reconcile(ROOT, stamp)
         if recovery["open_slots"]:
             plan = page_work.save(ROOT, stamp, packed, recovery)
-            return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "可预排稿": plan["path"]}, ensure_ascii=False)
+            return {}, "reserve", json.dumps({"版位": recovery["open_slots"], "全刊现缺字数": plan["issue_shortfall"],
+                                             "各空位建议约稿字数": plan["suggested_target_chars"],
+                                             "可预排稿": plan["path"]}, ensure_ascii=False)
         packed = copywrite.pack(ROOT, stamp)
     quality = packed.get("quality", {})
     if quality.get("ok") is not True:
@@ -637,7 +639,11 @@ def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
                                    ("reachable" if probe.get("ok") else "unavailable"))
                     if not stop.wait(min(15, max(0, deadline - time.monotonic() - 70))):
                         continue
-                journal.record("other_desks", "deferred", outcome="writer_unavailable",
+                outcome = ("writer_unavailable" if failure == "没有可用写稿 API" or
+                           result.get("code") in {"writer_service_failure", "completion_truncated"}
+                           else "awaiting_verified_reserves" if result.get("recovery", {}).get("open_slots")
+                           else "copy_needs_revision")
+                journal.record("other_desks", "deferred", outcome=outcome, error=failure,
                                failed_reserves=failed_reserves)
                 return
             break

@@ -35,7 +35,7 @@ def duplicates_withdrawn(story: dict, state: dict) -> str:
     title = _normalized(story.get("title"))
     sources = _source_keys(story)
     facts = {_normalized(fact.get("text")) for fact in story.get("facts", [])}
-    for sid, saved in state["withdrawn"].items():
+    for sid, saved in {**state.get("withdrawn", {}), **state.get("declined_reserves", {})}.items():
         old = saved.get("story", {})
         if old.get("event_date") != story.get("event_date"):
             continue
@@ -333,6 +333,7 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
             "replacement_id": first.get("replacement_id", ""), "replacements": replacements,
             "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": copy.deepcopy(state["open_slots"]),
             "reserve_ids": sorted(state["reserves"]),
+            "declined_reserves": copy.deepcopy(state.get("declined_reserves", {})),
             "reserve_details": [{"id": sid, "title": item["story"]["title"],
                                  "line": item["story"]["line"], "kind": item["story"]["kind"],
                                  "draft_ready": item.get("draft") is not None,
@@ -399,8 +400,8 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
         state = edition._recovery_state(document)
         rebalanced = _balance_heavy(root, stamp, document, state)
         active = {s["id"] for s in document.get("stories", [])}
-        if sid in state["withdrawn"]:
-            raise ValueError(f"备选 {sid} 已撤稿，不得重新作为备选")
+        if sid in state["withdrawn"] or sid in state["declined_reserves"]:
+            raise ValueError(f"备选 {sid} 已撤稿或退回，不得重新作为备选")
         if sid in active:
             previous = next((old for old, saved in state["withdrawn"].items()
                              if saved.get("replacement_id") == sid), "")
@@ -441,9 +442,53 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
         return _result(stamp, state, replacements, changed=bool(replacements or closed), closed=closed)
 
 
+def _exhausted(root: Path, stamp: str, sid: str) -> tuple[bool, str]:
+    path = root / "desk" / "稿件" / stamp / ".copy-failures" / f"{sid}.assignment.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, ""
+    if not isinstance(state, dict) or state.get("status") == "in_flight":
+        return False, ""
+    attempts = state.get("attempts")
+    if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 2:
+        return False, ""
+    if state.get("last_code") == "reassignment_denied" and not state.get("fallback_receipt"):
+        return False, ""
+    return True, str(state.get("last_error") or "备选写手与改派均未达标")
+
+
+def decline_exhausted(root: Path, stamp: str, sid: str | None = None) -> list[str]:
+    """Retire only unpromoted exhausted reserves while both writer and lineup are locked."""
+    root = Path(root).resolve()
+    declined = []
+    with copywrite._copy_lock(root, stamp) as acquired:
+        if not acquired:
+            return declined
+        with edition.assignment_lock(root, stamp):
+            document = edition._read_evidence_document(root, stamp)
+            state = edition._recovery_state(document)
+            active = {story["id"] for story in document.get("stories", [])}
+            for candidate, record in list(state["reserves"].items()):
+                if sid is not None and candidate != sid:
+                    continue
+                if candidate in active or record.get("draft") is not None:
+                    continue
+                exhausted, reason = _exhausted(root, stamp, candidate)
+                if not exhausted:
+                    continue
+                state["declined_reserves"][candidate] = {"story": copy.deepcopy(record["story"]), "reason": reason}
+                del state["reserves"][candidate]
+                declined.append(candidate)
+            if declined:
+                _commit(root, stamp, document, state, [])
+    return declined
+
+
 def reconcile(root: Path, stamp: str) -> dict:
     """Retry saved reserves and retire unnecessary slots without regenerating content."""
     root = Path(root).resolve()
+    decline_exhausted(root, stamp)
     with edition.assignment_lock(root, stamp):
         document = edition._read_evidence_document(root, stamp)
         state = edition._recovery_state(document)

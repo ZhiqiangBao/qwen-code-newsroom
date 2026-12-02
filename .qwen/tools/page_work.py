@@ -43,7 +43,23 @@ def save(root: Path, stamp: str, packed: dict, recovery: dict) -> dict:
             remaining = [s for s in remaining if s["id"] not in group]
         sections[line] = {"ready": ready, "inner_page_options": pages}
     path = root / "desk" / "版式" / f"{stamp}.预排.json"
-    result = {"date": stamp, "sections": sections, "open_slots": recovery["open_slots"],
+    missing = max(0, 18000 - packed["quality"]["body_chars"])
+    slots = recovery["open_slots"]
+    budgets = {}
+    flexible = []
+    for slot in slots:
+        if slot["requires_heavy"] or slot.get("headline"):
+            budgets[slot["withdrawn_id"]] = 2600 if slot["requires_heavy"] else 1000
+        else:
+            flexible.append(slot)
+    remaining = max(0, missing - sum(budgets.values()))
+    for index, slot in enumerate(flexible):
+        share = (remaining + len(flexible) - index - 1) // (len(flexible) - index)
+        low, high = (100, 300) if slot["kind"] == "快讯" else (350, 2800)
+        budgets[slot["withdrawn_id"]] = min(high, max(low, share))
+        remaining = max(0, remaining - budgets[slot["withdrawn_id"]])
+    result = {"date": stamp, "sections": sections, "open_slots": slots,
+              "issue_shortfall": missing, "suggested_target_chars": budgets,
               "path": path.relative_to(root).as_posix()}
     data = json.dumps(result, ensure_ascii=False, indent=2).encode("utf-8")
     if not path.is_file() or path.read_bytes() != data:

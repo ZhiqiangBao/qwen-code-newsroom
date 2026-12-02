@@ -187,6 +187,7 @@ def _save_writer_receipt(root: Path, stamp: str, slug: str, result: dict) -> Non
         rows = []
     rows.append({"method": receipt.get("method"), "route_key": receipt.get("route_key"),
                  "fallback_cause": receipt.get("fallback_cause"), "fact_groups": receipt.get("fact_groups"),
+                 "segments": receipt.get("segments"), "failure": receipt.get("failure"),
                  "outcome": "success" if result.get("ok") else result.get("code") or "content_failed"})
     _atomic_text(path, json.dumps(rows, ensure_ascii=False, indent=2))
 
@@ -365,7 +366,9 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                 "action": _advice(story)}, receipt
     sources = {source["id"]: source for source in story["sources"]}
     sections = []
-    for group in groups:
+    receipt["segments"] = []
+    weights = [sum(count_chars(story["facts"][i]["text"]) for i in group) for group in groups]
+    for number, group in enumerate(groups, 1):
         facts = []
         for index in group:
             fact = story["facts"][index]
@@ -374,39 +377,78 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                 source = sources[ref["source"]]
                 refs.append(f"来源：{source['name']}；原文：{source.get('url') or ''}；定位：{ref['locator']}；摘录：{ref['excerpt']}")
             facts.append(f"事实 {index + 1}：{fact['text']}\n" + "\n".join(refs))
-        prompt = (f"同一报道的独立部分，选题：{story['title']}。仅围绕本组事实写约 850 个汉字；"
-                  "逐项归属来源，解释只使用本组可核事实，不写总起或结语，不猜测其他组内容。"
+        written = sum(count_chars(section) for section in sections)
+        han_written = sum(len(re.findall(r"[\u4e00-\u9fff]", section)) for section in sections)
+        remaining_target = max(0, min(max(target, 2500), 2800) - written)
+        remaining_han = max(0, 2500 - han_written)
+        weight_left = sum(weights[number - 1:])
+        budget = round(remaining_target * weights[number - 1] / weight_left) if weight_left else 0
+        prompt = (f"同一报道的独立部分，选题：{story['title']}。本组篇幅参考约 {budget} 字；"
+                  f"全篇尚需至少 {remaining_han} 个汉字，剩余总篇幅上限 {max(0, 2800 - written)} 字，"
+                  "请为后续事实组保留必要空间。仅围绕本组事实，逐项归属来源，"
+                  "解释只使用本组可核事实，不写总起或结语，不猜测其他组内容。"
                   "不要标题、代码围栏或 YAML；资料不足时停写，不要重复或编造。\n" + "\n".join(facts))
-        response = api.complete([{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                                role=role, exclude_routes=routes - {primary})
-        if not response.get("ok"):
-            if response.get("code") == "reassignment_denied":
-                response = {**response, "code": "writer_service_failure"}
-            return response, receipt
-        if response.get("route_key") != primary:
-            return {"ok": False, "code": "writer_service_failure", "error": "无法确认分段写手线路"}, receipt
-        if response.get("finish_reason") == "length":
-            return {"ok": False, "code": "completion_truncated", "error": "分段输出达到长度上限",
-                    "usage": response.get("usage") or {}}, receipt
-        raw = _normalize_model_text(response.get("text") or "")
-        meta, body = parse_front(raw)
-        body = clean_copy_body(body)
-        if ((raw.startswith("---") and not meta) or raw.startswith("```") or not body
-                or edition.INTERNAL.search(body) or COT_RE.search(body) or STYLE_RE.search(body)
-                or count_chars(body) > 1200 or len(re.findall(r"[\u4e00-\u9fff]", body)) < 350):
-            return {"ok": False, "id": story["id"], "code": "segmented_invalid",
-                    "error": "分段正文不完整、过长或包含内部文字及套话", "action": _advice(story)}, receipt
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        record = {"group": number, "budget": budget, "attempts": []}
+        receipt["segments"].append(record)
+        for attempt in range(2):
+            response = api.complete(messages, role=role, exclude_routes=routes - {primary})
+            if not response.get("ok"):
+                record["attempts"].append({"chars": 0, "han": 0, "reasons": ["写稿服务失败"]})
+                receipt["failure"] = {"group": number, "reason": "写稿服务失败"}
+                if response.get("code") == "reassignment_denied":
+                    response = {**response, "code": "writer_service_failure"}
+                return response, receipt
+            if response.get("route_key") != primary:
+                record["attempts"].append({"chars": 0, "han": 0, "reasons": ["无法确认分段写手线路"]})
+                receipt["failure"] = {"group": number, "reason": "无法确认分段写手线路"}
+                return {"ok": False, "code": "writer_service_failure", "error": "无法确认分段写手线路"}, receipt
+            if response.get("finish_reason") == "length":
+                partial = response.get("text") or ""
+                record["attempts"].append({"chars": count_chars(partial),
+                                           "han": len(re.findall(r"[\u4e00-\u9fff]", partial)),
+                                           "reasons": ["输出截断"]})
+                receipt["failure"] = {"group": number, "reason": "输出截断"}
+                return {"ok": False, "code": "completion_truncated", "error": f"第 {number} 组输出达到长度上限",
+                        "usage": response.get("usage") or {}}, receipt
+            raw = _normalize_model_text(response.get("text") or "")
+            meta, body = parse_front(raw)
+            body = clean_copy_body(body)
+            reasons = []
+            if (raw.startswith("---") and not meta) or raw.startswith("```"):
+                reasons.append("格式不完整")
+            if not body:
+                reasons.append("正文为空")
+            if edition.INTERNAL.search(body) or COT_RE.search(body):
+                reasons.append("含内部文字或写作过程")
+            if STYLE_RE.search(body):
+                reasons.append("含套话")
+            record["attempts"].append({"chars": count_chars(body),
+                                       "han": len(re.findall(r"[\u4e00-\u9fff]", body)),
+                                       "reasons": reasons})
+            if not reasons:
+                break
+            if attempt:
+                receipt["failure"] = {"group": number, "reason": "；".join(reasons)}
+                return {"ok": False, "id": story["id"], "code": "segmented_invalid",
+                        "error": f"第 {number} 组：" + "；".join(reasons), "action": _advice(story)}, receipt
+            messages += [{"role": "assistant", "content": response.get("text") or ""},
+                         {"role": "user", "content": "请仅清理本组输出问题：" + "；".join(reasons)
+                          + "。保留已核事实和来源，不增补、重复或凑字；只输出正文。"}]
         sections.append(body)
-    paragraphs = [re.sub(r"[^\w\u4e00-\u9fff]", "", paragraph).casefold()
-                  for section in sections for paragraph in re.split(r"\n\s*\n", section) if paragraph.strip()]
-    for i, left in enumerate(paragraphs):
-        for right in paragraphs[i + 1:]:
+    paragraphs = [(number, re.sub(r"[^\w\u4e00-\u9fff]", "", paragraph).casefold())
+                  for number, section in enumerate(sections, 1)
+                  for paragraph in re.split(r"\n\s*\n", section) if paragraph.strip()]
+    for i, (left_group, left) in enumerate(paragraphs):
+        for right_group, right in paragraphs[i + 1:]:
             if left == right or (min(len(left), len(right)) >= 40 and difflib.SequenceMatcher(None, left, right, autojunk=False).ratio() >= .9):
+                receipt["failure"] = {"groups": [left_group, right_group], "reason": "存在重复或高度相似段落"}
                 return {"ok": False, "id": story["id"], "code": "segmented_duplicate",
                         "error": "分段存在重复或高度相似段落", "action": _advice(story)}, receipt
     body = "\n\n".join(sections)
     quality = _body_quality(story, body, target)
     if not quality["ok"] or quality["body_chars"] > 2800:
+        receipt["failure"] = {"reason": "合稿字数不达标", "chars": quality["body_chars"], "han": quality["han"]}
         return {"ok": False, "id": story["id"], "code": "segmented_length",
                 "error": "分段合稿未达到重稿汉字下限或超过单版上限", "quality": quality,
                 "action": _advice(story)}, receipt

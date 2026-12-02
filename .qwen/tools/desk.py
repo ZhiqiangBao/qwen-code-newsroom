@@ -829,6 +829,8 @@ def _write_reserve(root, stamp, sid) -> dict:
             return lineup_recovery.reserve(root, stamp, written["story"], written["draft"])
         if written.get("code") or copywrite._service_failure(written):
             break
+    if written.get("code") == "replace_story":
+        lineup_recovery.decline_exhausted(root, stamp, sid)
     return {**written, "recovery": lineup_recovery.status(root, stamp)}
 
 

@@ -7,6 +7,7 @@ tools:
   - web_fetch
   - mcp__desk__feed
   - mcp__desk__review_inputs
+  - mcp__desk__source_status
   - mcp__desk__put
 disallowedTools:
   - write_file

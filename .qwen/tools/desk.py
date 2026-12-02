@@ -871,6 +871,40 @@ def cmd_copy(args) -> dict:
     return result
 
 
+def cmd_fit_layout(args) -> dict:
+    import copywrite
+    import page_work
+    import revision
+    import source_archive
+
+    root, stamp = Path(args.root), _stamp(args.date)
+    edition.require_closed(root, stamp)
+    stories = edition.load_evidence(root, stamp)
+    drafts = copywrite._packed_items(root, stamp, stories)
+    packed = {"items": drafts, "quality": copywrite._edition_quality(root, stories, drafts)}
+    plan = page_work.plan(root, stamp, packed, stories=stories)
+    if plan.get("ok"):
+        return {"ok": True, "code": "already_fit", "pages": len(plan["pages"])}
+    changes = (plan.get("revision_plan") or {}).get("revisions") or []
+    if not changes:
+        return {"ok": False, "code": "no_projection", "action": plan["actions"]}
+    if any(change["max_chars"] >= change["current_chars"] for change in changes):
+        return {"ok": False, "code": "source_needed", "action": "投影需要补写，先核实可支持新增篇幅的事实。",
+                "revisions": changes}
+    change = changes[0]
+    sid = change["id"]
+    report = source_archive.evidence_report(root, stamp)
+    source = next(row for row in report["stories"] if row["id"] == sid)
+    if source["status"] == "missing":
+        return {**change, "ok": False, "code": "source_needed",
+                "action": "该稿存在已确认的原件缺口。先定向补证，再按同一投影修订。"}
+    if getattr(args, "inspect", False):
+        return {**change, "ok": True, "code": "planned"}
+    result = revision.revise(root, stamp, sid, change["evidence_digest"], stories[sid],
+                             min_chars=change["min_chars"], max_chars=change["max_chars"])
+    return {**change, **result, "code": "revised" if result.get("ok") else result.get("code", "revision_failed")}
+
+
 def cmd_pack(args) -> dict:
     import copywrite
     import lineup_recovery
@@ -898,6 +932,8 @@ def cmd_select(args) -> dict:
     root, stamp = Path(args.root), _stamp(args.date)
     raw = _load_body(args)
     request = json.loads(raw)
+    if isinstance(request, dict) and request.get("operation") == "fit_layout":
+        return cmd_fit_layout(args)
     if isinstance(request, dict) and request.get("operation") == "revise_story":
         import revision
         return revision.revise(root, stamp, request.get("id"), request.get("evidence_digest"), request.get("story"),
@@ -1614,6 +1650,11 @@ def main() -> None:
     pack.add_argument("--date", default=None)
     pack.set_defaults(func=cmd_pack)
 
+    fit = sub.add_parser("fit-layout", help="按核算过的整刊分版区间，仅交写手修订一篇，完成后重新分版")
+    fit.add_argument("--date", required=True)
+    fit.add_argument("--inspect", action="store_true", help="仅查看本次修订的篇幅、稿号和证据摘要")
+    fit.set_defaults(func=cmd_fit_layout)
+
     comp = sub.add_parser("compose", help="按版式 json 拼 HTML；无 pages 则失败")
     comp.add_argument("--date", default=None)
     comp.set_defaults(func=cmd_compose)
@@ -1691,7 +1732,7 @@ def main() -> None:
     try:
         recovered = None
         if args.cmd in {"copy", "select", "pack", "put", "compose", "prepare", "review", "review-inputs",
-                        "publish", "source", "source-status", "feed"}:
+                        "publish", "source", "source-status", "feed", "fit-layout"}:
             root, stamp = Path(args.root), _stamp(args.date)
             if (root / "schedule" / stamp / "revision" / "transaction.json").is_file():
                 import revision

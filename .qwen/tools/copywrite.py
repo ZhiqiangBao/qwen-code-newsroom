@@ -548,7 +548,8 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
 
 def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_chars: int = 0,
                  recovery: bool = False, exclude_routes: set[str] | None = None,
-                 *, allow_short_analysis: bool = False) -> dict:
+                 *, allow_short_analysis: bool = False, maximum_chars: int | None = None,
+                 prior_body: str | None = None) -> dict:
     """Generate from a validated single evidence record without writing a file."""
     slug = story["id"]
     kind = story["kind"]
@@ -591,6 +592,15 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     if recovery or minimum_chars:
         user += ("\n本次是定向返工：先按已核事实的时间顺序和各方材料重构，再用具名来源解释比较与证据边界。"
                  "不要重复事实、编造或用空泛背景凑篇幅；不足以支撑时停止。")
+    if prior_body is not None or maximum_chars is not None:
+        if prior_body is not None and (edition.INTERNAL.search(prior_body) or COT_RE.search(prior_body)):
+            return {"ok": False, "id": slug, "error": "旧正文含内部文字，不可作为修订上下文"}
+        if maximum_chars is not None:
+            user += f"\n硬性版面范围：正文 {minimum_chars}–{maximum_chars} 字（不含标题、图注及出处）；不得超过上限。"
+        if prior_body is not None:
+            user += (f"\n原正文 {count_chars(prior_body)} 字。以下旧正文仅作结构与篇幅参照，"
+                     "只能保留现有证据表中可核的事实；证据不支持的内容删除，不把旧稿当新增来源。"
+                     "按实际范围缩写或扩写，不重复、不编造、不凑字。\n旧正文：\n" + prior_body)
     messages = [{"role": "system", "content": sys}, {"role": "user", "content": user}]
     role = "analysis" if kind == "分析" else "ordinary"
     def complete(msgs):
@@ -675,7 +685,9 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
         else:
             issues.extend(quality["errors"])
         if minimum_chars and quality["body_chars"] < minimum_chars:
-            issues.append(f"返工正文须超过原稿，至少 {minimum_chars} 字")
+            issues.append(f"正文至少 {minimum_chars} 字")
+        if maximum_chars is not None and quality["body_chars"] > maximum_chars:
+            issues.append(f"正文不得超过 {maximum_chars} 字，实际 {quality['body_chars']} 字")
         filler = STYLE_RE.search(public)
         if filler:
             issues.append(f"删去『{filler.group(1)}』，以事实或具名解释替代")

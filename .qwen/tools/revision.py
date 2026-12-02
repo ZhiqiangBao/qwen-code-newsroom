@@ -172,9 +172,15 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
             revised_report = source_archive.evidence_report(root, stamp, document=revised_document)
             new_row = next(item for item in revised_report["stories"] if item["id"] == sid)
             _check_fact_changes(old, story, old_row, new_row)
-            duplicate = lineup_recovery._duplicates_active(story, document) or lineup_recovery.duplicates_withdrawn(story, state)
-            if duplicate:
-                raise ValueError(f"修订与已选或已撤退稿 {duplicate} 重复，请核对选题")
+            prior_records = {item["id"]: {"story": item} for item in document["stories"] if item["id"] != sid}
+            prior_records.update(state["withdrawn"])
+            prior_records.update(state["declined_reserves"])
+            prior_records.update(state["reserves"])
+            for other_id, record in prior_records.items():
+                candidate = {"withdrawn": {other_id: record}}
+                if (lineup_recovery.duplicates_withdrawn(story, candidate)
+                        and not lineup_recovery.duplicates_withdrawn(old, candidate)):
+                    raise ValueError(f"修订与已选、备选或已撤退稿 {other_id} 新增重复，请核对选题")
             if not draft_path.is_file():
                 raise ValueError("当前稿件不存在，不能进行保留原稿的修订")
             old_draft = draft_path.read_bytes()
@@ -192,8 +198,11 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                 slot.get("requires_heavy") and slot.get("kind") in {"普通", "深挖"}
                 and not slot.get("headline") for slot in state["open_slots"])
         target = min(max_chars, max(min_chars, copywrite._target(story)))
+        _, prior_body = copywrite.parse_front(old_draft.decode("utf-8-sig"))
+        prior_body = copywrite.clean_copy_body(prior_body)
         result = copywrite._draft_story(root, story, chars=target, minimum_chars=min_chars,
-                                        recovery=True, allow_short_analysis=allow_short)
+                                        recovery=True, allow_short_analysis=allow_short,
+                                        maximum_chars=max_chars, prior_body=prior_body)
         if not result.get("ok"):
             return {"ok": False, "id": sid, "code": result.get("code") or "revision_failed",
                     "error": result.get("error") or "写稿失败", "attempts": attempts + 1}

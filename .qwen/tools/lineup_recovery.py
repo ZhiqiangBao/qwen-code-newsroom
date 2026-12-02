@@ -122,22 +122,6 @@ def parse_reserves(root: Path, stamp: str, rows: object, active: set[str]) -> di
 
 def _slot(root: Path, stamp: str, story: dict, reason: str, stories: dict, state: dict) -> dict:
     sid = story["id"]
-    # A short failed analysis may still be the planned sole long-form role.
-    # Another already-qualified long article can carry that obligation instead.
-    other_heavy = False
-    for other_sid, other in stories.items():
-        if other_sid == story["id"] or other["kind"] not in {"深挖", "分析"}:
-            continue
-        other_path = _draft_path(root, stamp, other_sid)
-        if other_path.is_file():
-            try:
-                quality = _draft_check(other, other_path.read_text(encoding="utf-8-sig"))
-                other_heavy = quality["han"] >= 2500
-            except ValueError:
-                pass
-        if other_heavy:
-            break
-    heavy = story["kind"] in {"深挖", "分析"} and not other_heavy
     headline = False
     layout = root / "desk" / "版式" / f"{stamp}.json"
     if layout.is_file():
@@ -153,10 +137,49 @@ def _slot(root: Path, stamp: str, story: dict, reason: str, stories: dict, state
     end = edition.issue_date(stamp)
     return {"withdrawn_id": sid, "slot_origin": origin, "line": story["line"], "kind": story["kind"],
             "window_start": (end - timedelta(days=7)).isoformat(), "window_end_exclusive": stamp,
-            "requires_heavy": heavy, "requires_draft": requires_draft, "headline": headline, "reason": reason,
+            "requires_heavy": False, "requires_draft": requires_draft, "headline": headline, "reason": reason,
             "next": (("该席位的替补再次失败，只收已有完整合格成稿的备选；" if requires_draft else "优先已有成稿，也可提交有原件的备选另行约稿；") +
                      "须有本期可定位原件和事实引用，可跨线重排；重稿需满足 2500 汉字；"
                      "接替后重排并重新核稿、核图和终审，不得重新使用已撤稿件。")}
+
+
+def _balance_heavy(root: Path, stamp: str, document: dict, state: dict) -> bool:
+    """Assign at most one issue-wide long-form obligation to open slots.
+
+    A finished qualifying long article, or an active long-form assignment that
+    targets at least 2500 characters, already owns that obligation. Neither is
+    a publication approval: normal quality/review still require a real draft.
+    """
+    slots = state["open_slots"]
+    if not slots:
+        return False
+    covered = False
+    for story in document.get("stories", []):
+        if story.get("kind") not in {"分析", "深挖"}:
+            continue
+        path = _draft_path(root, stamp, story["id"])
+        if path.is_file():
+            try:
+                quality = _draft_check(story, path.read_text(encoding="utf-8-sig"))
+                if quality["han"] >= 2500:
+                    covered = True
+                    break
+            except (OSError, UnicodeError, ValueError):
+                pass
+        if copywrite._target(story) >= 2500:
+            covered = True
+            break
+    eligible = [slot for slot in slots if slot.get("kind") in {"分析", "深挖"}
+                or (slot.get("kind") == "普通" and not slot.get("headline"))]
+    chosen = None if covered or not eligible else min(
+        enumerate(eligible), key=lambda pair: (pair[1].get("kind") != "分析", pair[0]))[1]
+    changed = False
+    for slot in slots:
+        required = slot is chosen
+        if slot.get("requires_heavy") is not required:
+            slot["requires_heavy"] = required
+            changed = True
+    return changed
 
 
 def _eligible(slot: dict, record: dict) -> bool:
@@ -246,6 +269,7 @@ def _fill(root: Path, stamp: str, document: dict, state: dict, created: list) ->
             replacements.append({"withdrawn_id": slot["withdrawn_id"], "replacement_id": sid,
                                  "line": record["story"]["line"], "kind": record["story"]["kind"],
                                  "draft_ready": record.get("draft") is not None})
+            _balance_heavy(root, stamp, document, state)
             break
     return replacements
 
@@ -330,6 +354,8 @@ def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
         state = edition._recovery_state(document)
         stories = edition._validate_evidence(stamp, document, allow_open=bool(state["open_slots"]))
         if story_id in state["withdrawn"]:
+            if _balance_heavy(root, stamp, document, state):
+                _commit(root, stamp, document, state, [])
             previous = state["withdrawn"][story_id].get("replacement_id", "")
             replacements = ([{"withdrawn_id": story_id, "replacement_id": previous}] if previous else [])
             result = _result(stamp, state, replacements, changed=False, withdrawn_id=story_id)
@@ -346,6 +372,7 @@ def withdraw(root: Path, stamp: str, story_id: str, reason: str) -> dict:
                                          "slot_origin": slot["slot_origin"]}
         document["stories"] = [s for s in document["stories"] if s["id"] != story_id]
         state["open_slots"].append(slot)
+        _balance_heavy(root, stamp, document, state)
         created = []
         try:
             replacements = _fill(root, stamp, document, state, created)
@@ -366,6 +393,7 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
     with edition.assignment_lock(root, stamp):
         document = edition._read_evidence_document(root, stamp)
         state = edition._recovery_state(document)
+        rebalanced = _balance_heavy(root, stamp, document, state)
         active = {s["id"] for s in document.get("stories", [])}
         if sid in state["withdrawn"]:
             raise ValueError(f"备选 {sid} 已撤稿，不得重新作为备选")
@@ -378,6 +406,8 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
                     path = _draft_path(root, stamp, sid)
                     if not path.is_file() or path.read_text(encoding="utf-8-sig") != record["draft"].lstrip("\ufeff"):
                         raise ValueError(f"备选 {sid} 已接替但稿件不同，请按正常写稿流程处理")
+                if rebalanced:
+                    _commit(root, stamp, document, state, [])
                 result = _result(stamp, state, [{"withdrawn_id": previous, "replacement_id": sid}], changed=False)
                 result["layout_stale"] = status(root, stamp)["layout_stale"]
                 return result
@@ -397,7 +427,7 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
         try:
             replacements = _fill(root, stamp, document, state, created)
             closed = _close_surplus(root, stamp, document, state)
-            if previous_record != record or replacements or closed:
+            if rebalanced or previous_record != record or replacements or closed:
                 _commit(root, stamp, document, state, created)
         except BaseException:
             for path, data in reversed(created):
@@ -413,12 +443,13 @@ def reconcile(root: Path, stamp: str) -> dict:
     with edition.assignment_lock(root, stamp):
         document = edition._read_evidence_document(root, stamp)
         state = edition._recovery_state(document)
+        rebalanced = _balance_heavy(root, stamp, document, state)
         created = []
         try:
             replacements = _fill(root, stamp, document, state, created)
             closed = _close_surplus(root, stamp, document, state)
             changed = bool(replacements or closed)
-            if changed:
+            if changed or rebalanced:
                 _commit(root, stamp, document, state, created)
         except BaseException:
             for path, data in reversed(created):
@@ -435,7 +466,9 @@ def status(root: Path, stamp: str) -> dict:
     edition.issue_date(stamp)
     if not edition._evidence_path(root, stamp).is_file():
         return _result(stamp, {"withdrawn": {}, "reserves": {}, "open_slots": []}, [], changed=False)
-    state = edition._recovery_state(edition._read_evidence_document(root, stamp))
+    document = edition._read_evidence_document(root, stamp)
+    state = edition._recovery_state(document)
+    _balance_heavy(root, stamp, document, state)
     result = _result(stamp, state, [], changed=False)
     if state["withdrawn"]:
         try:

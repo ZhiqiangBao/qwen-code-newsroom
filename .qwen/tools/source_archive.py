@@ -14,7 +14,8 @@ import catalog
 import edition
 import net
 
-MAX_ORIGINAL_BYTES = 400_000
+MAX_ORIGINAL_BYTES = net.PUBLIC_MAX_BYTES
+MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_ARTICLES = 200
 MAX_BODY_CHARS = 40_000
 
@@ -121,6 +122,21 @@ def _valid_snapshot(root: Path, row: dict) -> bool:
             and hashlib.sha256(body.read_bytes()).hexdigest() == snapshot.get("body_sha256"))
 
 
+def _stored_bytes(folder: Path) -> int:
+    """Count actual on-disk bytes once per stored original/body file, including orphans."""
+    originals = folder / "原件"
+    if not originals.exists():
+        return 0
+    if originals.is_symlink() or not originals.is_dir() or not originals.resolve().is_relative_to(folder.resolve()):
+        raise ValueError("原件目录无效或超出素材目录")
+    total = 0
+    for path in originals.iterdir():
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("原件目录存在非常规文件，请先核对")
+        total += path.stat().st_size
+    return total
+
+
 def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: str, final_url: str,
                   *, line: str = "", title: str = "", published_date: str = "", source: str = "") -> dict:
     """Persist only actual HTTP bytes and their parsed text, or leave the index intact."""
@@ -148,13 +164,18 @@ def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: st
         count = sum(1 for row in rows if isinstance(row.get("snapshot"), dict))
         if count >= MAX_ARTICLES:
             raise ValueError(f"本刊原件已达 {MAX_ARTICLES} 条上限")
-        if raw_path.exists() and hashlib.sha256(raw_path.read_bytes()).hexdigest() != digest:
+        raw_exists, body_exists = raw_path.exists(), body_path.exists()
+        if raw_exists and (raw_path.stat().st_size != len(raw) or hashlib.sha256(raw_path.read_bytes()).hexdigest() != digest):
             raise ValueError("原件哈希路径已被不同文件占用")
-        if body_path.exists() and body_path.read_bytes() != body_bytes:
+        if body_exists and (body_path.stat().st_size != len(body_bytes) or body_path.read_bytes() != body_bytes):
             raise ValueError("原件正文路径已被不同文件占用")
-        if not raw_path.exists():
+        stored = _stored_bytes(folder)
+        additional = (0 if raw_exists else len(raw)) + (0 if body_exists else len(body_bytes))
+        if additional and stored + additional > MAX_TOTAL_BYTES:
+            raise ValueError(f"本刊原件及正文已用 {stored} 字节，新增 {additional} 字节超过 {MAX_TOTAL_BYTES} 字节总上限")
+        if not raw_exists:
             _atomic(raw_path, raw)
-        if not body_path.exists():
+        if not body_exists:
             _atomic(body_path, body_bytes)
         snapshot = {"original_url": url, "final_url": final_url, "content_type": content_type,
                     "fetched_at": datetime.now(timezone.utc).isoformat(), "sha256": digest,

@@ -16,6 +16,9 @@ UA = (
 )
 
 
+# Separate from the smaller feed limit in get(): original article pages may
+# include substantial markup, but must still be bounded while being read.
+PUBLIC_MAX_BYTES = 2 * 1024 * 1024
 _state = threading.local()
 
 
@@ -116,11 +119,11 @@ def get_public(url: str, timeout: int = 8) -> tuple[int, bytes, str]:
                 if encoding != "identity":
                     raise ValueError("compressed response not accepted")
                 size = response.getheader("Content-Length")
-                if size and int(size) > 400_000:
-                    raise ValueError("response exceeds 400000 bytes")
-                raw = response.read(400_001)
-                if len(raw) > 400_000:
-                    raise ValueError("response exceeds 400000 bytes")
+                if size and int(size) > PUBLIC_MAX_BYTES:
+                    raise ValueError(f"response exceeds {PUBLIC_MAX_BYTES} bytes")
+                raw = response.read(PUBLIC_MAX_BYTES + 1)
+                if len(raw) > PUBLIC_MAX_BYTES:
+                    raise ValueError(f"response exceeds {PUBLIC_MAX_BYTES} bytes")
                 _state.request = {"status": "ok", "http": response.status, "final_url": current}
                 return response.status, raw, response.getheader("Content-Type", "")
             finally:

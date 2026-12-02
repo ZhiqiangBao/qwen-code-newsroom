@@ -304,6 +304,10 @@ def _close_surplus(root: Path, stamp: str, document: dict, state: dict) -> list[
                 pass
     if total < 18000 or not heavy or not headline or len(stories) > 20:
         return []
+    import page_work
+    packed = {"quality": quality_report, "items": copywrite._packed_items(root, stamp, stories)}
+    if not page_work.plan(root, stamp, packed, stories=stories)["ok"]:
+        return []
     closed = [slot["withdrawn_id"] for slot in state["open_slots"]]
     for sid in closed:
         state["withdrawn"][sid]["resolution"] = "裁掉版位；待重新分版并复验整期"

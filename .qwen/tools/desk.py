@@ -788,6 +788,8 @@ def cmd_pack(args) -> dict:
     result["recovery"] = lineup_recovery.status(root, stamp)
     if result["recovery"].get("open_slots"):
         result["page_work"] = page_work.save(root, stamp, result, result["recovery"])
+    if result["quality"]["ok"]:
+        result["pagination"] = page_work.plan(root, stamp, result)
     return result
 
 

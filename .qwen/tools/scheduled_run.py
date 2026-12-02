@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import asyncio
 import hashlib
 import json
@@ -28,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHINA_TIME = timezone(timedelta(hours=8))
 REQUIRED_TOOLS = {"plan", "writer_status", "select", "copy_lineup", "pack", "put", "compose", "prepare", "review", "review_inputs"}
 TRANSIENT_TYPE = {"NetworkError", "APIConnectionError", "APIConnectionTimeoutError", "ServiceUnavailableError", "RateLimitError"}
-TRANSIENT_CODES = {"ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"}
+TRANSIENT_CODES = {"ETIMEDOUT", "ECONNRESET", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "EPIPE"}
 
 
 class FailedRun(Exception):
@@ -50,6 +51,80 @@ def resolve_edition(value: str | None, collect: bool) -> str:
     return (monday + timedelta(days=7) if collect else monday).isoformat()
 
 
+def process_identity(pid: int) -> str | None:
+    """Return the Windows process creation time; None means it cannot be verified."""
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                       ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                                       ctypes.POINTER(wintypes.FILETIME)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return None
+    try:
+        created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                      ctypes.byref(kernel_time), ctypes.byref(user_time)):
+            return None
+        return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def reconcile_interrupted(journal: "Journal", stamp: str) -> None:
+    # Reconcile only proven prior lock owners. Legacy candidates qualify when
+    # their recorded stage could only be reached while holding this lock.
+    folder = ROOT / "schedule" / stamp
+    resumed = []
+    for path in folder.glob("*/run.json"):
+        if path.parent == journal.path:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            pid, identity = data.get("owner_pid"), data.get("owner_identity")
+            if data.get("status") != "running":
+                continue
+            # Old candidate journals only entered these stages after acquiring
+            # the same edition lock; failed contenders remained at startup.
+            legacy_stages = {"runtime", "mcp", "writer", "copy", "candidate",
+                             "candidate_feedback", "candidate_review", "delivery", "retry_wait"}
+            legacy = ("owner_pid" not in data and data.get("mode") == "candidate"
+                      and data.get("stage") in legacy_stages
+                      and datetime.fromisoformat(data["started_at"]) < datetime.fromisoformat(journal.data["started_at"]))
+            if legacy:
+                current = None
+            elif data.get("lock_acquired") is not True or not isinstance(pid, int) or not identity:
+                continue
+            else:
+                current = process_identity(pid)
+            # OpenProcess failure is ambiguous (dead or inaccessible); require
+            # the lock and a creation time for a reused PID to establish death.
+            if not legacy and current is None:
+                kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                handle = kernel.OpenProcess(0x1000, False, pid)
+                error = ctypes.get_last_error()
+                if handle:
+                    kernel.CloseHandle(handle)
+                    continue
+                if error != 87:  # ERROR_INVALID_PARAMETER: PID no longer exists
+                    continue
+            elif not legacy and current == identity:
+                continue
+            data.update(status="interrupted", interrupted_at=now().isoformat(),
+                        resume_run=journal.path.name, resume="下次运行接续既有成果")
+            tmp = path.with_name("run.json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            resumed.append(path.parent.name)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    if resumed:
+        journal.record("startup", resumed_runs=resumed)
+
+
 class Journal:
     def __init__(self, stamp: str, mode: str):
         started = now()
@@ -57,7 +132,8 @@ class Journal:
         folder.mkdir(parents=True, exist_ok=True)
         self.path = Path(tempfile.mkdtemp(prefix=f"{started:%Y%m%d-%H%M%S}-{mode}-", dir=folder))
         self.began = time.monotonic()
-        self.data = {"edition": stamp, "mode": mode, "started_at": started.isoformat(), "attempt": 0}
+        self.data = {"edition": stamp, "mode": mode, "started_at": started.isoformat(), "attempt": 0,
+                     "owner_pid": os.getpid(), "owner_identity": process_identity(os.getpid()), "lock_acquired": False}
         self.record("startup")
 
     def record(self, stage: str, status: str = "running", **fields) -> None:
@@ -87,7 +163,15 @@ def edition_lock(stamp: str):
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def _editor_events(pipe, log, disconnected: threading.Event) -> None:
+def _editor_events(pipe, log_path: Path, disconnected: threading.Event) -> None:
+    with log_path.open("ab") as log:
+        try:
+            _read_editor_events(pipe, log, disconnected)
+        finally:
+            pipe.close()
+
+
+def _read_editor_events(pipe, log, disconnected: threading.Event) -> None:
     # Tool results can contain entire screenshots. Keep diagnostics without a
     # second copy of those images, article text, or source documents on disk.
     limit = 65536
@@ -131,7 +215,7 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
         reader = None
         disconnected = threading.Event()
         if editor_stream:
-            reader = threading.Thread(target=_editor_events, args=(child.stdout, out, disconnected), daemon=True)
+            reader = threading.Thread(target=_editor_events, args=(child.stdout, stdout, disconnected), daemon=True)
             reader.start()
         completed_early = False
 
@@ -177,8 +261,11 @@ def command(argv: list[str], journal: Journal, name: str, timeout: float,
             raise
         finally:
             if reader:
-                reader.join()
-                child.stdout.close()
+                # A grandchild may inherit stdout after the immediate child exits.
+                # Never wait indefinitely for that unrelated handle to close.
+                reader.join(timeout=5)
+                if reader.is_alive():
+                    raise FailedRun("采编输出管道未关闭，已保留诊断并中断本轮", retryable=True)
         if disconnected.is_set():
             raise FailedRun("Qwen 采编会话内的 desk 未连接，重建本期编辑台连接", retryable=True)
     return (0 if completed_early else child.returncode), stdout, stderr
@@ -320,6 +407,18 @@ def transient_qwen_exit(out: Path, err: Path) -> bool:
             return True
         if isinstance(error, dict) and error.get("status") in {408, 429, 500, 502, 503, 504}:
             return True
+    # Qwen also emits transport failures as plain stderr, not JSON. Read only
+    # a bounded tail; do not persist prompts or source material in diagnostics.
+    for path in (out, err):
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - 131072))
+                tail = stream.read().decode("utf-8", errors="replace")
+            if re.search(r"\b(?:UND_ERR_SOCKET|EPIPE|ECONNRESET|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)\b", tail):
+                return True
+        except OSError:
+            pass
     return False
 
 
@@ -408,8 +507,11 @@ def candidate_check(journal: Journal, stamp: str, attempt: int, deadline: float)
     if quality.get("ok") is not True:
         summary = {key: quality.get(key) for key in ("errors", "pending_ids", "action")}
         return {}, "copy", "按 pack 的缺口仅处理对应稿件，补证或换题后复验。\n" + json.dumps(summary, ensure_ascii=False)
+    pagination = page_work.plan(ROOT, stamp, packed)
+    if not pagination["ok"]:
+        return {}, "rebudget", "\n".join(pagination["actions"])
     if not (ROOT / "desk" / "版式" / f"{stamp}.json").is_file():
-        return {}, "makeup", "将已达标稿件与已核来源的图片交 makeup，按实测正文规划各版并保存版式。"
+        return {}, "makeup", "pack.pagination.pages 给出按实际稿量验算的各版组合；编排工位安排合格配图，提交 pages 与 figures 后复验。"
     try:
         edition.require_current_layout(ROOT, stamp)
     except ValueError as exc:
@@ -620,6 +722,10 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
                       f"{action}")
         if turn == 1 and previous_action:
             prompt += f"\n上次未完成的原因：{previous_action}"
+        if stage == "rebudget":
+            prompt += ("\n由自动约稿编辑接手。用 pack.pagination.actions 找到缺口最小的同线组合。"
+                       "有新事实则更新对应证据与篇幅，使用 copy_lineup 对该篇返工；证据不足则用本期其他已核备稿调整阵容。"
+                       "保留其他已成稿、快讯与独版重稿。再次 pack 得到 pagination.ok 后把 pages 移交排版工位。")
         remaining = int(deadline - time.monotonic())
         budget = max(45, min(45 * 60, remaining - 20))
         journal.record("candidate" if turn == 1 else "candidate_feedback", feedback_turn=turn,
@@ -644,9 +750,11 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
             code, out, err = command([args.node, args.qwen_cli, "--model", "qwen3.8-flash",
                                       "-p", prompt, "--approval-mode", "auto-edit",
                                       "--max-wall-time", f"{budget}s", "--max-tool-calls", "400", "--output-format", "stream-json"],
-                                     journal, f"qwen-{attempt}-{turn}", remaining,
+                                     journal, f"qwen-{attempt}-{turn}", min(budget, max(1, deadline - time.monotonic())),
                                      progress=lambda: record_desk_progress(journal, stamp), editor_stream=True,
                                      completed=reserve_done if stage == "reserve" else None)
+        except subprocess.TimeoutExpired as exc:
+            raise FailedRun("采编阶段超过运行时限，保存进度后重试", retryable=True) from exc
         finally:
             stop.set()
             if partner:
@@ -716,6 +824,9 @@ def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
     try:
         with (nullcontext() if mode == "check" else edition_lock(stamp)):
             try:
+                if mode != "check":
+                    reconcile_interrupted(journal, stamp)
+                    journal.record("startup", lock_acquired=True)
                 journal.record("startup", attempt=1, process_exit=None)
                 deadline = time.monotonic() + seconds
                 if mode == "collect":

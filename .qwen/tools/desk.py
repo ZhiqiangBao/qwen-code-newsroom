@@ -158,6 +158,8 @@ def _read_archive(dest: Path, stamp: str) -> list:
 
 
 def cmd_feed(args) -> dict:
+    import source_archive
+
     root = Path(args.root)
     stamp = _stamp(args.date)
     line = args.line
@@ -186,7 +188,7 @@ def cmd_feed(args) -> dict:
     labs = catalog.lab_status(rows, cfg, start, end)
     archived = [row for row in _read_archive(dest, stamp) if row.get("line") == line and row.get("url") and row.get("excerpt")]
     excerpts = [{**{k: row.get(k) for k in ("title", "source", "url", "published_date", "fetched_date", "excerpt_origin")},
-                 "excerpt": str(row["excerpt"])[:600]} for row in archived[:6]]
+                 "excerpt": str(row["excerpt"])[:600], "snapshot": row.get("snapshot")} for row in archived[:6]]
     out = {"ok": bool(archived) or any(x["status"] in {"ok", "cached", "degraded"} for x in statuses), "cmd": "feed",
            "via": "sources", "date": stamp, "line": line,
            "window": {"start": start, "end": end, "end_exclusive": True},
@@ -196,6 +198,7 @@ def cmd_feed(args) -> dict:
                       "date_status": row.get("date_status")} for row in rows if row.get("role") == "clue"][:20],
            "materials_path": f"desk/素材/{stamp}/资料.json" if (dest / "资料.json").is_file() else None,
            "materials_total": len(archived), "materials": excerpts,
+           "originals_total": sum(1 for row in archived if source_archive._valid_snapshot(root, row)),
            "catalog": f"desk/素材/{stamp}/目录-{line}.json"}
     _write(dest / f"目录-{line}.json", {**out, "items": rows[:40]})
     return out
@@ -365,26 +368,95 @@ def cmd_plan(args) -> dict:
 
 
 def cmd_collect(args) -> dict:
+    import source_archive
+
     root = Path(args.root)
     stamp = _stamp(args.date)
     start, end = catalog.window(stamp)
     dest = _dest(root, stamp)
-    material_file = dest / "资料.json"
     prior = _read_archive(dest, stamp)
+    prior_urls = {catalog.canonical_url(row.get("url") or "") for row in prior}
     _, feeds, statuses = catalog.collect_sources(_cfg(root), dest / ".source-cache",
                                                  start, end, include_hot=True,
                                                  historical=date.today().isoformat() >= end)
+    captures, problems = [], []
+    def retain(line, row, url, raw, ctype, final_url):
+        try:
+            captured = source_archive.save_response(root, stamp, url, raw, ctype, final_url,
+                line=line, title=row.get("title") or "", published_date=row.get("date") or "",
+                source=row.get("source") or "")
+            captures.append(captured)
+            return captured
+        except (OSError, ValueError) as exc:
+            problems.append({"url": url, "error": str(exc)})
+            return None
     materials = catalog.collect_materials(feeds, prior, date.today().isoformat(),
-                                          allow_fetch=date.today().isoformat() < end)
-    import publish as site
-    site._atomic_write(material_file, json.dumps({"date": stamp, "materials": materials},
-                                                  ensure_ascii=False, indent=2).encode("utf-8"))
+                                          allow_fetch=date.today().isoformat() < end, on_page=retain)
+    materials = source_archive.merge(root, stamp, materials)
     quotes = cmd_quotes(args, refresh=True)
     return {"materials_path": f"desk/素材/{stamp}/资料.json", "materials_total": len(materials),
-            "materials_added": len(materials) - len(prior),
+            "materials_added": sum(1 for row in materials if catalog.canonical_url(row.get("url") or "") not in prior_urls),
+            "originals_saved": sum(1 for row in captures if not row.get("cached")),
+            "originals_reused": sum(1 for row in captures if row.get("cached")),
+            "original_errors": problems[:20],
             "ok": any(feeds.values()) or any(item["status"] in {"ok", "cached", "degraded"} for item in statuses),
             "date": stamp, "counts": {line: len(rows) for line, rows in feeds.items()}, "sources": statuses,
             "quotes_status": {name: quotes.get(name) for name in ("tencent", "baidu")}}
+
+
+def cmd_source(args) -> dict:
+    import source_archive
+
+    root = Path(args.root).resolve()
+    stamp = _stamp(args.date)
+    if getattr(args, "selected", False):
+        from concurrent.futures import ThreadPoolExecutor
+        stories = edition.load_evidence(root, stamp)
+        requested = {}
+        for story in stories.values():
+            for source in story["sources"]:
+                key = catalog.canonical_url(source["url"])
+                if key and key not in requested:
+                    requested[key] = {"url": source["url"], "line": story["line"],
+                                      "title": source.get("name") or story.get("title") or "",
+                                      "published_date": source.get("published_at") or "",
+                                      "source": source.get("origin") or ""}
+        archived = source_archive.read(root, stamp)["materials"]
+        valid = {catalog.canonical_url(row.get("url") or "") for row in archived
+                 if source_archive._valid_snapshot(root, row)}
+        missing = [row for key, row in requested.items() if key not in valid]
+        offset = getattr(args, "offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset 须为非负整数")
+        batch = missing[offset:offset + 8]
+        def one(row):
+            try:
+                return source_archive.capture(root, stamp, row["url"], line=row["line"],
+                                              title=row["title"], published_date=row["published_date"],
+                                              source=row["source"])
+            except (OSError, ValueError) as exc:
+                return {"ok": False, "url": row["url"], "error": str(exc)}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(one, batch))
+        successful = [r for r in results if r.get("ok")]
+        errors = [{"url": r.get("url"), "error": r.get("error")} for r in results if not r.get("ok")]
+        remaining = len(missing) - len(successful)
+        # Offset refers to the original missing list; successful captures disappear on
+        # the next call, so advance only past this batch's failures.
+        next_offset = offset + len(errors) if offset + len(batch) < len(missing) else None
+        return {"ok": True, "cmd": "source", "date": stamp, "selected": True,
+                "total": len(requested), "reused": len(valid & requested.keys()),
+                "attempted": len(batch), "saved": len(successful), "remaining": remaining,
+                "complete": remaining == 0, "failures": errors, "next_offset": next_offset,
+                "captured": [{"url": r.get("url"), "snapshot": r.get("snapshot")} for r in successful]}
+    result = source_archive.capture(root, stamp, args.url, line=getattr(args, "line", "") or "",
+                                    title=getattr(args, "title", "") or "",
+                                    published_date=getattr(args, "published_date", "") or "")
+    result["cmd"] = "source"
+    result["date"] = stamp
+    if result.get("ok"):
+        result["body"] = (root / result["snapshot"]["body_path"]).read_text(encoding="utf-8")
+    return result
 
 
 def cmd_check(args) -> dict:
@@ -460,7 +532,7 @@ def cmd_ingest(args) -> dict:
             f"日期：{day}\n"
             f"要点：{note}\n"
             f"图片线索：{pic}\n"
-            f"原文：\n{body.strip()}\n"
+            f"素材整理：\n{body.strip()}\n"
         )
         path.write_text(text, encoding="utf-8")
     rel = str(path.relative_to(Path(args.root))).replace("\\", "/")
@@ -479,6 +551,13 @@ def cmd_ingest(args) -> dict:
     }
     if file_kind == "快讯":
         out["n_flash"] = n_flash
+    if url != "未获取":
+        import source_archive
+        try:
+            captured = source_archive.capture(Path(args.root), stamp, url, line=line, title=title, published_date=day)
+            out["source_capture"] = {key: captured.get(key) for key in ("ok", "cached", "url", "snapshot", "error") if key in captured}
+        except (OSError, ValueError) as exc:
+            out["source_capture"] = {"ok": False, "error": str(exc)}
     return out
 
 
@@ -651,6 +730,8 @@ def cmd_copy(args) -> dict:
     import lineup_recovery
 
     root, stamp = Path(args.root), _stamp(args.date)
+    if getattr(args, "reserve_id", None):
+        return _write_reserve(root, stamp, args.reserve_id)
     if args.lineup or getattr(args, "materials", False):
         result = copywrite.copy_materials(root, stamp,
             ids=getattr(args, "ids", "") or "",
@@ -722,10 +803,30 @@ def cmd_select(args) -> dict:
     raw = _load_body(args)
     request = json.loads(raw)
     if isinstance(request, dict) and request.get("operation") == "reserve":
-        return lineup_recovery.reserve(root, stamp, request.get("story"), request.get("draft"))
-    if isinstance(request, dict) and request.get("operation") == "status":
+        state = lineup_recovery.reserve(root, stamp, request.get("story"), request.get("draft"))
+        sid = request["story"]["id"]
+        if not any(row["id"] == sid and row.get("needs_copy_for") for row in state["reserve_details"]):
+            return state
+    elif isinstance(request, dict) and request.get("operation") == "write_reserve":
+        sid = request.get("id")
+    elif isinstance(request, dict) and request.get("operation") == "status":
         return lineup_recovery.status(root, stamp)
-    return edition.save_evidence(root, stamp, raw)
+    else:
+        return edition.save_evidence(root, stamp, raw)
+    return _write_reserve(root, stamp, sid)
+
+
+def _write_reserve(root, stamp, sid) -> dict:
+    import copywrite
+    import lineup_recovery
+
+    for _ in range(2):
+        written = copywrite.write_reserve_copy(root, stamp, sid)
+        if written.get("ok") and "draft" in written:
+            return lineup_recovery.reserve(root, stamp, written["story"], written["draft"])
+        if written.get("code") or copywrite._service_failure(written):
+            break
+    return {**written, "recovery": lineup_recovery.status(root, stamp)}
 
 
 def cmd_prepare(args) -> dict:
@@ -1337,6 +1438,7 @@ def main() -> None:
     copy.add_argument("--date", default=None)
     copy.add_argument("--lineup", action="store_true")
     copy.add_argument("--materials", action="store_true", help="按入选证据写稿，再生成稿件目录")
+    copy.add_argument("--reserve-id", help="由写稿服务完成已登记备选，合格后按当前版位接替")
     copy.add_argument("--id", default=None)
     copy.add_argument("--title", default=None)
     copy.add_argument("--line", default=None)
@@ -1394,6 +1496,17 @@ def main() -> None:
     refs.add_argument("--group", required=True, choices=("stories", "figures", "pages"))
     refs.add_argument("--id", default="")
     refs.set_defaults(func=cmd_review_inputs)
+
+    source = sub.add_parser("source", help="打开来源并保存可核验原件")
+    source.add_argument("--date", required=True)
+    source_target = source.add_mutually_exclusive_group(required=True)
+    source_target.add_argument("--url")
+    source_target.add_argument("--selected", action="store_true")
+    source.add_argument("--offset", type=int, default=0, help="入选来源缺失原件清单的起始偏移")
+    source.add_argument("--line", default="")
+    source.add_argument("--title", default="")
+    source.add_argument("--published-date", default="")
+    source.set_defaults(func=cmd_source)
 
     mats = sub.add_parser("materials", help="列出素材路径，不含正文")
     mats.add_argument("--date", default=None)

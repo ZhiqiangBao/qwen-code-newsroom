@@ -102,11 +102,15 @@ def plan(date: str = "") -> str:
 
 
 @mcp.tool(
-    description="After plan: returns this line's saved materials with source URLs and excerpts (up to 6, 600 characters each), materials_total, fetch_urls, hot and labs_missing. line=人工智能|科技|娱乐|动漫.",
+    description="Read an edition's saved materials by line (人工智能|科技|娱乐|动漫). Supply date and url to retrieve and archive that particular source, or reopen the verified local copy. Returns its location and source metadata.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
-def feed(line: str, date: str = "") -> str:
+def feed(line: str = "", date: str = "", url: str = "") -> str:
+    if url:
+        if not date:
+            return _json({"ok": False, "error": "存原件须给出刊期日期"})
+        return _json(_run(["source", "--date", date, "--url", url], timeout=90))
     if not (line or "").strip():
         return _json({"ok": False, "error": "missing line"})
     return _json(_run(["feed", "--line", line.strip(), *_date(date)], timeout=90))
@@ -347,13 +351,18 @@ def review_inputs(date: str, group: str, id: str = "") -> str:
 
 
 @mcp.tool(
-    description="Select this edition's verified stories. Initial evidence may include reserves [{story, draft?}]. To fill an open slot send {operation:'reserve', story: verified alternative, draft?: existing manuscript text}; read {operation:'status'} to see vacancies. A ready substitute is promoted automatically.",
+    description="Select verified stories and optional reserves [{story,draft?}]. Fill an opening with {operation:'reserve',story:verified alternative,draft?:existing manuscript}. If the slot requires finished copy, the writer takes that assignment. Resume a registered reserve with {operation:'write_reserve',id}. Inspect vacancies with {operation:'status'}.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
 def select(date: str, evidence: str) -> str:
+    try:
+        request = json.loads(evidence)
+    except ValueError:
+        return _json({"ok": False, "error": "evidence 须为 JSON 对象"})
+    writing = isinstance(request, dict) and request.get("operation") in ("reserve", "write_reserve")
     with _body_tmp(evidence, prefix="desk-evidence-") as body_file:
-        return _json(_run(["select", "--date", date, "--body-file", body_file], timeout=20))
+        return _json(_run(["select", "--date", date, "--body-file", body_file], timeout=3600 if writing else 20))
 
 
 @mcp.tool(

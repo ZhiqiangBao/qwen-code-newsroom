@@ -5,12 +5,15 @@ model: qwen3.8-flash
 tools:
   - read_file
   - web_fetch
+  - mcp__desk__feed
   - mcp__desk__review_inputs
   - mcp__desk__put
 disallowedTools:
   - write_file
   - edit
 ---
+
+用 `mcp__desk__feed(date=刊期, url=来源链接)` 打开证据所指的原件。按返回的本地文件、定位和引文检查相应段落；原件打不开时记录具体缺口并退回。
 
 读 `rules/prose.md`、本期证据表、入选稿和实际候选。按稿件 ID 打开关键来源原件，逐项比对标题、导语、正文、署名、数字、日期、专名、引语、图表和文内来源链接，检查结论是否超出证据、文章是否回答选题问题。同根转述只算一条证据链；只有标题不能证明正文细节。重大指控核独立来源和当事方回应。无法打开或核实的事项记为待核，不得猜测或判通过。
 

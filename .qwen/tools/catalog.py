@@ -17,7 +17,7 @@ from pathlib import Path
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit, urlunsplit
 
-from net import decode, get, last_request
+from net import decode, get, get_public, last_request
 
 ROOT = Path(__file__).resolve().parents[2]
 LINES = ("人工智能", "科技", "娱乐", "动漫")
@@ -724,30 +724,50 @@ def _material_text(raw: str) -> str:
 
 
 def collect_materials(feeds: dict, previous: list, observed_date: str, allow_fetch: bool = True,
-                      per_line: int = 5) -> list:
-    """Accumulate dated source excerpts; request at most per_line article pages per line."""
+                      per_line: int = 5, on_page=None) -> list:
+    """Accumulate dated excerpts; optionally retain the same fetched page bytes."""
     out = list(previous)
-    seen = {canonical_url(row.get("url") or "") for row in out if isinstance(row, dict)}
+    positions = {canonical_url(row.get("url") or ""): i for i, row in enumerate(out) if isinstance(row, dict)}
     for line in LINES:
         requested = 0
         for row in feeds.get(line, []):
             url = canonical_url(row.get("url") or "")
-            if not url or url in seen or not row.get("date") or row.get("role") != "article":
+            if not url or not row.get("date") or row.get("role") != "article":
                 continue
-            text = _material_text(row.get("excerpt") or "")
-            origin = "rss"
-            if not text and allow_fetch and requested < per_line:
+            pos = positions.get(url)
+            old = out[pos] if pos is not None else None
+            if old and old.get("snapshot"):
+                continue
+            text = _material_text(row.get("excerpt") or (old or {}).get("excerpt") or "")
+            origin = (old or {}).get("excerpt_origin") or "rss"
+            # Fetch even when an RSS excerpt exists: only actual response bytes are an original.
+            if allow_fetch and requested < per_line:
                 requested += 1
-                code, raw, ctype = get(url, timeout=8)
+                code, raw, ctype = get_public(url, timeout=8)
+                final_url = last_request().get("final_url") or url
                 if code == 200 and raw and ("html" in ctype.lower() or "text" in ctype.lower()):
-                    text = _material_text(decode(raw, ctype))
-                origin = "page"
+                    fetched = _material_text(decode(raw, ctype))
+                    if fetched:
+                        text, origin = fetched, "page"
+                        if on_page is not None:
+                            captured = on_page(line, row, url, raw, ctype, final_url)
+                            if captured and captured.get("ok"):
+                                if pos is None:
+                                    positions[url] = len(out)
+                                    out.append(captured)
+                                else:
+                                    out[pos] = {**old, **captured}
+                                continue
             if not text:
                 continue
-            out.append({"line": line, "title": row.get("title"), "source": row.get("source"),
-                        "url": url, "published_date": row.get("date"), "fetched_date": observed_date,
-                        "excerpt": text, "excerpt_origin": origin})
-            seen.add(url)
+            candidate = {"line": line, "title": row.get("title"), "source": row.get("source"),
+                         "url": url, "published_date": row.get("date"), "fetched_date": observed_date,
+                         "excerpt": text, "excerpt_origin": origin}
+            if pos is None:
+                positions[url] = len(out)
+                out.append(candidate)
+            elif not old.get("excerpt"):
+                out[pos] = {**old, **candidate}
     return out
 
 

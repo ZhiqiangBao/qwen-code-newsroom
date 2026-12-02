@@ -1,0 +1,219 @@
+"""Capture actual fetched article responses and retain verifiable provenance."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import catalog
+import edition
+import net
+
+MAX_ORIGINAL_BYTES = 400_000
+MAX_ARTICLES = 200
+MAX_BODY_CHARS = 40_000
+
+
+def _url(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("来源须为不含账户信息的 HTTP(S) 文章链接")
+        return catalog.canonical_url(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("来源须为不含账户信息的 HTTP(S) 文章链接") from exc
+
+
+def _folder(root: Path, stamp: str) -> Path:
+    edition.issue_date(stamp)
+    path = Path(root).resolve() / "desk" / "素材" / stamp
+    if not path.resolve().is_relative_to(Path(root).resolve()):
+        raise ValueError("素材目录超出项目范围")
+    return path
+
+
+def read(root: Path, stamp: str) -> dict:
+    path = _folder(root, stamp) / "资料.json"
+    if not path.is_file():
+        return {"date": stamp, "materials": []}
+    document = json.loads(path.read_text(encoding="utf-8-sig"))
+    if (not isinstance(document, dict) or document.get("date") != stamp
+            or not isinstance(document.get("materials"), list)
+            or any(not isinstance(row, dict) for row in document["materials"])):
+        raise ValueError(f"资料归档无法读取，已保留原文件 {path}")
+    return document
+
+
+@contextmanager
+def _lock(folder: Path):
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ".source-archive.lock"
+    if not path.resolve().is_relative_to(folder.resolve()):
+        raise ValueError("原件锁路径超出素材目录")
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".capture-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _body(raw: bytes, content_type: str) -> str:
+    text = net.decode(raw, content_type)
+    if not catalog._material_text(text):
+        raise ValueError("来源未返回足够的文章正文，或返回验证/错误页面")
+    if "<" in text:
+        parser = catalog._ArticleText()
+        parser.feed(text)
+        body = "\n".join(parser.parts)
+    else:
+        body = " ".join(text.split())
+    if len(body) > MAX_BODY_CHARS:
+        raise ValueError(f"正文超过 {MAX_BODY_CHARS} 字上限，未保存截断原件")
+    return body
+
+
+def _valid_snapshot(root: Path, row: dict) -> bool:
+    snapshot = row.get("snapshot")
+    if not isinstance(snapshot, dict):
+        return False
+    raw_path = snapshot.get("raw_path")
+    body_path = snapshot.get("body_path")
+    if not isinstance(raw_path, str) or not isinstance(body_path, str):
+        return False
+    root = Path(root).resolve()
+    raw = (root / raw_path).resolve()
+    body = (root / body_path).resolve()
+    if not raw.is_relative_to(root) or not body.is_relative_to(root) or not raw.is_file() or not body.is_file():
+        return False
+    if raw.stat().st_size > MAX_ORIGINAL_BYTES:
+        return False
+    return (hashlib.sha256(raw.read_bytes()).hexdigest() == snapshot.get("sha256")
+            and hashlib.sha256(body.read_bytes()).hexdigest() == snapshot.get("body_sha256"))
+
+
+def save_response(root: Path, stamp: str, url: str, raw: bytes, content_type: str, final_url: str,
+                  *, line: str = "", title: str = "", published_date: str = "", source: str = "") -> dict:
+    """Persist only actual HTTP bytes and their parsed text, or leave the index intact."""
+    root = Path(root).resolve()
+    original_url, final = _url(url), _url(final_url)
+    if not isinstance(raw, bytes) or not raw or len(raw) > MAX_ORIGINAL_BYTES:
+        raise ValueError(f"原件为空或超过 {MAX_ORIGINAL_BYTES} 字节，未保存")
+    if not any(kind in (content_type or "").lower() for kind in ("html", "text", "xml")):
+        raise ValueError("来源类型不是可读取的文本或 HTML，未保存")
+    body = _body(raw, content_type)
+    digest = hashlib.sha256(raw).hexdigest()
+    body_bytes = body.encode("utf-8")
+    folder = _folder(root, stamp)
+    raw_path = folder / "原件" / f"{digest}.source"
+    body_path = folder / "原件" / f"{digest}.txt"
+    for path in (raw_path, body_path):
+        if not path.resolve().is_relative_to(folder.resolve()):
+            raise ValueError("原件路径超出素材目录")
+    with _lock(folder):
+        doc = read(root, stamp)
+        rows = doc["materials"]
+        existing = next((row for row in rows if catalog.canonical_url(row.get("url") or "") == original_url), None)
+        if existing and _valid_snapshot(root, existing):
+            return {"ok": True, "cached": True, **existing}
+        count = sum(1 for row in rows if isinstance(row.get("snapshot"), dict))
+        if count >= MAX_ARTICLES:
+            raise ValueError(f"本刊原件已达 {MAX_ARTICLES} 条上限")
+        if raw_path.exists() and hashlib.sha256(raw_path.read_bytes()).hexdigest() != digest:
+            raise ValueError("原件哈希路径已被不同文件占用")
+        if body_path.exists() and body_path.read_bytes() != body_bytes:
+            raise ValueError("原件正文路径已被不同文件占用")
+        if not raw_path.exists():
+            _atomic(raw_path, raw)
+        if not body_path.exists():
+            _atomic(body_path, body_bytes)
+        snapshot = {"original_url": url, "final_url": final_url, "content_type": content_type,
+                    "fetched_at": datetime.now(timezone.utc).isoformat(), "sha256": digest,
+                    "bytes": len(raw), "body_sha256": hashlib.sha256(body_bytes).hexdigest(),
+                    "raw_path": raw_path.relative_to(root).as_posix(),
+                    "body_path": body_path.relative_to(root).as_posix(), "body_chars": len(body)}
+        row = {"line": line, "title": title, "source": source, "url": original_url,
+               "published_date": published_date, "fetched_date": snapshot["fetched_at"][:10],
+               "excerpt": body[:4000], "excerpt_origin": "page", "snapshot": snapshot}
+        if existing is not None:
+            for key in ("line", "title", "source", "published_date"):
+                if not row[key]:
+                    row[key] = existing.get(key) or ""
+            rows[rows.index(existing)] = {**existing, **row}
+        else:
+            rows.append(row)
+        _atomic(folder / "资料.json", (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        return {"ok": True, "cached": False, **row}
+
+
+def capture(root: Path, stamp: str, url: str, *, line: str = "", title: str = "", published_date: str = "", source: str = "") -> dict:
+    root = Path(root).resolve()
+    requested = _url(url)
+    for row in read(root, stamp)["materials"]:
+        if catalog.canonical_url(row.get("url") or "") == requested and _valid_snapshot(root, row):
+            return {"ok": True, "cached": True, **row}
+    status, raw, ctype = net.get_public(url, timeout=8)
+    if status != 200:
+        info = net.last_request()
+        reason = (str(info.get("detail") or info.get("error") or "连接失败")[:160]
+                  if status == 0 else f"HTTP {status}")
+        return {"ok": False, "url": url, "error": f"来源抓取失败（{reason}）；请重新打开原件或更换来源"}
+    final_url = net.last_request().get("final_url") or url
+    try:
+        return save_response(root, stamp, url, raw, ctype, final_url, line=line, title=title,
+                             published_date=published_date, source=source)
+    except ValueError as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
+
+
+def merge(root: Path, stamp: str, incoming: list) -> list:
+    """Merge collect results without losing captures committed concurrently."""
+    root = Path(root).resolve()
+    folder = _folder(root, stamp)
+    with _lock(folder):
+        doc = read(root, stamp)
+        rows = doc["materials"]
+        index = {catalog.canonical_url(row.get("url") or ""): i for i, row in enumerate(rows)}
+        for row in incoming:
+            key = catalog.canonical_url(row.get("url") or "")
+            if not key:
+                continue
+            if key in index:
+                i = index[key]
+                # A captured source takes precedence over a legacy RSS/summary row.
+                if not _valid_snapshot(root, rows[i]) and _valid_snapshot(root, row):
+                    rows[i] = {**rows[i], **row}
+            else:
+                rows.append(row)
+                index[key] = len(rows) - 1
+        _atomic(folder / "资料.json", (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        return rows

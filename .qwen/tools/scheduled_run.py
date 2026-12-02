@@ -353,6 +353,7 @@ def record_desk_progress(journal: Journal, stamp: str) -> None:
     proof = desk / "版面" / stamp
     saved = {
         "materials": sum(1 for p in (desk / "素材" / stamp).glob("*/*.md") if p.is_file()),
+        "originals": sum(1 for p in (desk / "素材" / stamp / "原件").glob("*.source")),
         "evidence": (desk / "证据" / f"{stamp}.json").is_file(),
         "drafts": sum(1 for p in (desk / "稿件" / stamp).glob("*.md") if p.is_file()),
         "layout": (desk / "版式" / f"{stamp}.json").is_file(),
@@ -360,6 +361,12 @@ def record_desk_progress(journal: Journal, stamp: str) -> None:
         "proofs": sum(1 for p in proof.glob("*.png") if p.is_file()),
         "receipts": [name for name in ("核稿", "核图", "终审") if (proof / (name + ".json")).is_file()],
     }
+    try:
+        catalog = json.loads((desk / "稿件" / stamp / "目录.json").read_text(encoding="utf-8"))
+        saved["evidence_matched_drafts"] = catalog["n"]
+        saved["body_chars"] = catalog["quality"]["body_chars"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     if saved != journal.data.get("saved"):
         journal.record(journal.data["stage"], saved=saved)
 
@@ -481,9 +488,13 @@ def advance_copy(journal: Journal, stamp: str, attempt: int, turn: int, deadline
 
 def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
     """Proceed with unaffected assignments while the editor fills an open slot."""
+    import api
     import copywrite
     journal = Journal(stamp, "other_desks")
     step = 0
+    offered = set()
+    failed_reserves = []
+    service_retries = 0
     try:
         while not stop.is_set() and deadline - time.monotonic() >= 70:
             state = lineup_recovery.status(ROOT, stamp)
@@ -492,13 +503,70 @@ def work_other_desks(stamp: str, deadline: float, stop: threading.Event):
             preview = page_work.save(ROOT, stamp, copywrite.pack(ROOT, stamp), state)
             step += 1
             journal.record("other_desks", page_work=preview["path"], copy_step=step)
+            reserve_id = next((row["id"] for row in state["reserve_details"]
+                               if row.get("needs_copy_for") and row["id"] not in offered), None)
+            if reserve_id:
+                _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy",
+                                     "--date", stamp, "--reserve-id", reserve_id], journal,
+                                    f"reserve-{step}", min(900, deadline - time.monotonic()))
+                result = last_record(out)
+                if result.get("code") == "copy_in_progress":
+                    stop.wait(5)
+                else:
+                    offered.add(reserve_id)
+                    if result.get("ok") is not True:
+                        failed_reserves.append(reserve_id)
+                continue
             _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "copy", "--materials", "--date", stamp],
                                 journal, f"copy-{step}", min(900, deadline - time.monotonic()))
-            if last_record(out).get("continue") is not True:
-                break
-        journal.record("complete", "succeeded", outcome="ready_work_saved")
+            result = last_record(out)
+            if result.get("code") == "copy_in_progress":
+                stop.wait(5)
+                continue
+            if result.get("continue") is True:
+                service_retries = 0
+                continue
+            if result.get("ok") is not True:
+                failure = str(result.get("error") or "")
+                if failure == "没有可用写稿 API" and service_retries < 1:
+                    service_retries += 1
+                    probe = api.preflight()
+                    journal.record("other_desks", "running", writer_probe=probe.get("kind") or
+                                   ("reachable" if probe.get("ok") else "unavailable"))
+                    if not stop.wait(min(15, max(0, deadline - time.monotonic() - 70))):
+                        continue
+                journal.record("other_desks", "deferred", outcome="writer_unavailable",
+                               failed_reserves=failed_reserves)
+                return
+            break
+        if failed_reserves:
+            journal.record("other_desks", "deferred", outcome="reserve_copy_failed",
+                           failed_reserves=failed_reserves)
+        else:
+            journal.record("complete", "succeeded", outcome="ready_work_saved")
     except (OSError, ValueError, KeyError, FailedRun, subprocess.TimeoutExpired) as exc:
         journal.record("other_desks", "deferred", error=str(exc))
+
+
+def verify_saved_sources(stamp: str):
+    journal = Journal(stamp, "source_check")
+    deadline = time.monotonic() + 180
+    offset = 0
+    try:
+        for batch in range(1, 26):
+            journal.record("sources", batch=batch)
+            _, out, _ = command([sys.executable, "-B", ".qwen/tools/desk.py", "source",
+                                 "--date", stamp, "--selected", "--offset", str(offset)],
+                                journal, f"selected-{batch}", max(1, deadline - time.monotonic()))
+            result = last_record(out)
+            offset = result.get("next_offset")
+            journal.record("sources", remaining=result.get("remaining"),
+                           source_report=out.relative_to(ROOT).as_posix())
+            if not result.get("ok") or offset is None or time.monotonic() >= deadline:
+                break
+        journal.record("complete", "succeeded" if result.get("complete") else "deferred")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        journal.record("sources", "deferred", error=str(exc))
 
 
 def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float) -> dict:
@@ -508,6 +576,8 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
     # A writer outage has a separate recovery path. It cannot invalidate
     # selection, image work or a review of drafts already on disk.
     preflight(args, journal, attempt, needs_writer=False)
+    if attempt == 1 and (ROOT / "desk" / "证据" / f"{stamp}.json").is_file():
+        threading.Thread(target=verify_saved_sources, args=(stamp,)).start()
     if stage == "copy":
         result, stage, reason = advance_copy(journal, stamp, attempt, 0, deadline)
         if result.get("ok"):
@@ -542,9 +612,10 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float)
             prompt = (f"你是《星期时报》{stamp} 的备稿编辑。正式撤稿已经生效，当前待补版位：{reason}。"
                       "其他稿件正在独立处理。先看 pack 的备稿池、预排和本期各线 feed。"
                       "优先用已核且成稿的同刊备选；同线缺稿时从其他适合的采访线查可承担该职能的题。"
-                      "核实窗口内原件、出处、定位及摘录，交一个不同的合规题目。"
+                      "用 mcp__desk__feed(date=刊期,url=原件链接)打开并留存原件，核实窗口、出处、定位及摘录。"
                       "调用 mcp__desk__select(date,evidence)，evidence 是 {operation:'reserve',story:完整单篇证据} 的 JSON；"
-                      "有真实成稿可附 draft 原文。明示需要独版或分析的按版位要求供稿。"
+                      "重稿证据充足时规划 target_chars 为 2500–2800；如需成稿，正式写稿服务接手，可用 "
+                      "{operation:'write_reserve',id:已登记编号} 接续。有既存合格成稿时可附 draft。"
                       "看到 replacement_id 后移交排版；还有开放版位就继续。不要将旧稿改 ID 送回，不要手改证据文件。"
                       f"{action}")
         if turn == 1 and previous_action:

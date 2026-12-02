@@ -217,7 +217,8 @@ def _chat_openai(ep: dict, messages: list[dict], cfg: dict) -> dict:
         }
     except Exception as e:
         detail = getattr(e, "message", None) or str(e)
-        return {"ok": False, "error": str(e), "detail": str(detail)[:400], "v1": v1}
+        return {"ok": False, "error": str(e), "detail": str(detail)[:400], "v1": v1,
+                "status_code": getattr(e, "status_code", None)}
 
 
 def _chat_local(ep: dict, messages: list[dict], cfg: dict) -> dict:
@@ -238,6 +239,7 @@ def _chat_local(ep: dict, messages: list[dict], cfg: dict) -> dict:
             "error": f"http {e.code}",
             "detail": e.read()[:400].decode("utf-8", "replace"),
             "v1": v1,
+            "status_code": e.code,
         }
     except Exception as e:
         return {"ok": False, "error": str(e), "v1": v1}
@@ -348,7 +350,8 @@ def complete(messages: list[dict], start: bool = True, role: str = "ordinary",
         ready = prepare(ep, start=start)
         tag = ep.get("id") or ep.get("base_url") or "?"
         if not ready.get("ok"):
-            tried.append({"id": tag, "stage": "prepare", "error": ready.get("error")})
+            tried.append({"id": tag, "route_key": _route_key(ep), "stage": "prepare",
+                          "kind": "unavailable", "error": ready.get("error")})
             continue
         live = ready["endpoint"]
         result = _chat(live, messages, cfg)
@@ -357,8 +360,22 @@ def complete(messages: list[dict], start: bool = True, role: str = "ordinary",
             result["route_key"] = _route_key(ep)
             result["port"] = ready.get("port")
             return result
-        tried.append({"id": tag, "stage": "chat", "error": result.get("error"), "v1": result.get("v1")})
-    return {"ok": False, "error": "没有可用写稿 API", "tried": tried}
+        status = result.get("status_code")
+        if not isinstance(status, int):
+            match = re.search(r"\b(401|403|404|408|429|500|502|503|504)\b", str(result.get("error") or ""))
+            status = int(match.group(1)) if match else None
+        kind = ("permission" if status in (401, 403) else
+                "transient" if status in (408, 429, 500, 502, 503, 504) else "other")
+        tried.append({"id": tag, "route_key": _route_key(ep), "stage": "chat",
+                      "kind": kind, "status_code": status,
+                      "error": result.get("error"), "v1": result.get("v1")})
+    blocked_reassignment = bool(exclude_routes and tried and
+                                all(row.get("kind") == "permission" for row in tried))
+    result = {"ok": False, "error": "没有可用写稿 API", "tried": tried,
+              "excluded_route_keys": sorted(exclude_routes or set())}
+    if blocked_reassignment:
+        result["code"] = "reassignment_denied"
+    return result
 
 
 def preflight() -> dict:

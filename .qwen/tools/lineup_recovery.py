@@ -150,7 +150,9 @@ def _slot(root: Path, stamp: str, story: dict, reason: str, stories: dict, state
                         if saved.get("replacement_id") == sid), None)
     origin = predecessor[1].get("slot_origin", predecessor[0]) if predecessor else sid
     requires_draft = predecessor is not None
+    end = edition.issue_date(stamp)
     return {"withdrawn_id": sid, "slot_origin": origin, "line": story["line"], "kind": story["kind"],
+            "window_start": (end - timedelta(days=7)).isoformat(), "window_end_exclusive": stamp,
             "requires_heavy": heavy, "requires_draft": requires_draft, "headline": headline, "reason": reason,
             "next": (("该席位的替补再次失败，只收已有完整合格成稿的备选；" if requires_draft else "优先已有成稿，也可提交有原件的备选另行约稿；") +
                      "须有本期可定位原件和事实引用，可跨线重排；重稿需满足 2500 汉字；"
@@ -176,7 +178,7 @@ def _eligible(slot: dict, record: dict) -> bool:
         quality = record.get("draft_quality")
         if quality is not None and quality.get("han", 0) < 2500:
             return False
-        if quality is None and (story.get("target_chars") or 0) < 2500:
+        if quality is None and copywrite._target(story) < 2500:
             return False
     if slot.get("headline"):
         if kind not in {"普通", "深挖"}:
@@ -303,6 +305,16 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
             "replacement_id": first.get("replacement_id", ""), "replacements": replacements,
             "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": copy.deepcopy(state["open_slots"]),
             "reserve_ids": sorted(state["reserves"]),
+            "reserve_details": [{"id": sid, "title": item["story"]["title"],
+                                 "line": item["story"]["line"], "kind": item["story"]["kind"],
+                                 "draft_ready": item.get("draft") is not None,
+                                 "compatible_slots": [slot["withdrawn_id"] for slot in state["open_slots"]
+                                                      if not duplicates_withdrawn(item["story"], state) and _eligible(slot, item)],
+                                 "needs_copy_for": [slot["withdrawn_id"] for slot in state["open_slots"]
+                                                    if slot.get("requires_draft") and item.get("draft") is None
+                                                    and not duplicates_withdrawn(item["story"], state)
+                                                    and _eligible(slot, {**item, "draft": "待生成合格稿"})]}
+                                for sid, item in sorted(state["reserves"].items())],
             "next": (("该席位已连续失败，请提交已有完整合格成稿的备选 reserve，或待其余稿满足整期条件后裁位。"
                        if any(slot.get("requires_draft") for slot in state["open_slots"]) else
                        "提交有原件的备选 reserve；保留其他稿件继续写作。") if state["open_slots"] else
@@ -376,7 +388,9 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
         previous_record = state["reserves"].get(sid)
         if previous_record is not None and previous_record != record:
             previous = previous_record
-            if previous.get("story") != record["story"] or previous.get("draft") is not None or record.get("draft") is None:
+            changed_fields = {k for k in previous["story"].keys() | record["story"].keys()
+                              if previous["story"].get(k) != record["story"].get(k)}
+            if previous.get("draft") is not None or changed_fields - {"target_chars"}:
                 raise ValueError(f"备选 {sid} 已有不同记录，请保留原件并使用新的 ID")
         state["reserves"][sid] = record
         created = []

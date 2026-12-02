@@ -166,6 +166,19 @@ def _copy_busy(stamp: str) -> dict:
             "code": "copy_in_progress"}
 
 
+def _service_story(root: Path, stamp: str, sid: str) -> dict | None:
+    try:
+        document = edition._read_evidence_document(root, stamp)
+        for story in document.get("stories", []):
+            if story.get("id") == sid:
+                return story
+        record = edition._recovery_state(document)["reserves"].get(sid) or {}
+        story = record.get("story") if isinstance(record, dict) else None
+        return story if isinstance(story, dict) else None
+    except (ValueError, OSError):
+        return None
+
+
 def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: str,
                source_path: str, chars: int | None = None) -> dict:
     with _copy_lock(root, stamp) as acquired:
@@ -220,10 +233,11 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
         if not isinstance(attempts, int) or attempts < 0:
             attempts = 0
         if attempts >= 2:
-            return {"ok": False, "id": slug, "code": "replace_story", "error": "写手与改派均未达标，须撤稿或换题"}
+            return {"ok": False, "id": slug, "code": "replace_story", "cause": state.get("last_code") or "",
+                    "error": "写手与改派均未达标，须撤稿或换题"}
         service = read(service_path)
         if service.get("code") == "completion_truncated":
-            original = edition.load_evidence(root, stamp).get(service.get("id"))
+            original = _service_story(root, stamp, service.get("id"))
             if original and service.get("writer_signature") == _writer_signature(original):
                 return {"ok": False, "id": slug, "code": "completion_truncated", "error": "共因输出截断，先调整写稿配置"}
             service_path.unlink(missing_ok=True)
@@ -251,24 +265,15 @@ def write_copy(root: Path, stamp: str, slug: str, title: str, line: str, kind: s
             elif result.get("code") != "obsolete" and not _service_failure(result):
                 _atomic_text(state_path, json.dumps({"attempts": attempts + 1,
                              "route_key": result.get("route_key") or previous_route,
-                             "last_error": result.get("error") or "copy failed"}, ensure_ascii=False))
+                             "last_error": result.get("error") or "copy failed", "last_code": result.get("code") or ""}, ensure_ascii=False))
                 if attempts + 1 >= 2:
-                    result.update(code="replace_story", action="写手与改派均未达标，请撤稿或换题。")
+                    result.update(cause=result.get("code") or "", code="replace_story", action="写手与改派均未达标，请撤稿或换题。")
         return result
 
-def _write_copy(
-    root: Path, stamp: str, slug: str, title: str, line: str, kind: str,
-    source_path: str, chars: int | None = None, minimum_chars: int = 0, recovery: bool = False,
-    exclude_routes: set[str] | None = None,
-) -> dict:
-    """Write only a selected, validated evidence record; never read raw materials."""
-    try:
-        stories = edition.load_evidence(root, stamp)
-    except (ValueError, OSError) as exc:
-        return {"ok": False, "error": str(exc)}
-    story = stories.get(slug)
-    if not story:
-        return {"ok": False, "error": "稿件不在已选证据中", "id": slug}
+def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_chars: int = 0,
+                 recovery: bool = False, exclude_routes: set[str] | None = None) -> dict:
+    """Generate from a validated single evidence record without writing a file."""
+    slug = story["id"]
     kind = story["kind"]
     line = story["line"]
     title = story["title"]
@@ -312,6 +317,9 @@ def _write_copy(
     result = complete(messages)
     for attempt in range(2):
         if not result.get("ok"):
+            if result.get("code") == "reassignment_denied":
+                return {**result, "id": slug, "error": "改派端点无权访问，其他写稿线路仍可使用",
+                        "action": "该稿改派不可用，请撤稿或换题；继续处理其他稿件。"}
             return result
         if result.get("finish_reason") == "length":
             return {"ok": False, "id": slug, "code": "completion_truncated",
@@ -355,13 +363,168 @@ def _write_copy(
     by = field(meta.get("by") or "本报综合")
     via = field(result.get("via") or "")
     n = count_chars(body)
-    dest = root / "desk" / "稿件" / stamp
-    dest.mkdir(parents=True, exist_ok=True)
-    path = dest / f"{slug}.md"
     md = (f"---\nid: {field(slug)}\nline: {field(line)}\nkind: {field(kind)}\n"
           f"kicker: {kicker}\nhed: {hed}\ndeck: {deck}\nby: {by}\n"
           f"via: {via}\nsource: {field(source_path)}\nevidence_digest: {edition.story_digest(story)}\n"
           f"chars: {n}\n---\n\n{body.strip()}\n")
+    return {"ok": True, "id": slug, "draft": md, "hed": hed, "line": line,
+            "kind": kind, "chars": n, "target": target, "via": via, "quality": quality,
+            "route_key": result.get("route_key") or ""}
+
+
+def _reserve_snapshot(root: Path, stamp: str, slug: str) -> tuple[dict, dict, list]:
+    """Validate a registered reserve against the current, locked assignment."""
+    import lineup_recovery
+    document = edition._read_evidence_document(root, stamp)
+    state = edition._recovery_state(document)
+    record = state["reserves"].get(slug)
+    if (not isinstance(record, dict) or not isinstance(record.get("story"), dict)
+            or slug in state["withdrawn"] or any(st.get("id") == slug for st in document.get("stories", []))):
+        raise ValueError("备选已撤回、晋用或不存在")
+    story = record["story"]
+    end = edition.issue_date(stamp)
+    from datetime import timedelta
+    if edition._check_story(story, end - timedelta(days=7), end) != slug:
+        raise ValueError("备选 ID 不一致")
+    if lineup_recovery.duplicates_withdrawn(story, state):
+        raise ValueError("备选与已撤稿重复")
+    if (root / "desk" / "稿件" / stamp / f"{slug}.md").exists():
+        raise ValueError("备选 ID 的公开稿路径已被占用")
+    return story, record, state["open_slots"]
+
+
+def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
+    """Generate one registered reserve for the caller to pass to reserve().
+
+    The returned story and draft are internal handoff data; no public draft is
+    materialized here. reserve() revalidates them while committing promotion.
+    """
+    import lineup_recovery
+    if not isinstance(slug, str) or not edition.ID.fullmatch(slug):
+        return {"ok": False, "error": "备选 ID 无效"}
+    with _copy_lock(root, stamp) as acquired:
+        if not acquired:
+            return _copy_busy(stamp)
+        with edition.assignment_lock(root, stamp):
+            try:
+                story, record, slots = _reserve_snapshot(root, stamp, slug)
+            except (ValueError, OSError) as exc:
+                return {"ok": False, "id": slug, "code": "obsolete", "error": str(exc)}
+            if not slots:
+                return {"ok": False, "id": slug, "code": "no_open_slot", "error": "当前没有待补版位"}
+            existing = record.get("draft")
+            if existing is not None:
+                try:
+                    quality = lineup_recovery._draft_check(story, existing)
+                except ValueError as exc:
+                    return {"ok": False, "id": slug, "error": str(exc)}
+                suitable = [slot for slot in slots if lineup_recovery._eligible(slot,
+                            {"story": story, "draft": existing, "draft_quality": quality})]
+                if not suitable:
+                    return {"ok": False, "id": slug, "code": "no_compatible_slot", "error": "现有备稿不适合待补版位"}
+                return {"ok": True, "id": slug, "story": story, "draft": existing,
+                        "evidence_digest": edition.story_digest(story), "skipped": True}
+            # This checks eligibility from the evidence and target only; actual
+            # body counts must pass _eligible again after generation.
+            suitable = [slot for slot in slots if lineup_recovery._eligible(
+                {**slot, "requires_draft": False}, {"story": story})]
+            if not suitable:
+                return {"ok": False, "id": slug, "code": "no_compatible_slot", "error": "备选体裁或证据不适合待补版位"}
+            slot = suitable[0]
+            target = 2600 if slot.get("requires_heavy") else (1000 if slot.get("headline") else _target(story))
+            digest = edition.story_digest(story)
+        failure_dir = root / "desk" / "稿件" / stamp / ".copy-failures"
+        state_path = failure_dir / f"{slug}.assignment.json"
+        service_path = failure_dir / "service.json"
+        def read(path):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            return value if isinstance(value, dict) else {}
+        state = read(state_path)
+        attempts = state.get("attempts", 0)
+        if not isinstance(attempts, int) or attempts < 0:
+            attempts = 0
+        if attempts >= 2 or (state.get("status") == "in_flight" and not state.get("route_key")):
+            return {"ok": False, "id": slug, "code": "replace_story", "cause": state.get("last_code") or "",
+                    "error": "备选写手与改派已用尽，请换其他备选"}
+        service = read(service_path)
+        if service.get("code") == "completion_truncated":
+            try:
+                document = edition._read_evidence_document(root, stamp)
+                known = {st["id"]: st for st in document.get("stories", [])}
+                known.update({sid: item.get("story") for sid, item in edition._recovery_state(document)["reserves"].items()})
+                prior = known.get(service.get("id"))
+            except (ValueError, OSError):
+                prior = None
+            if prior and service.get("writer_signature") == _writer_signature(prior):
+                return {"ok": False, "id": slug, "code": "completion_truncated", "error": "共因输出截断，先调整写稿配置"}
+            service_path.unlink(missing_ok=True)
+        previous_route = state.get("route_key") or ""
+        role = "analysis" if story["kind"] == "分析" else "ordinary"
+        try:
+            alternatives = [route for route in api.eligible_routes(role) if route != previous_route]
+        except (OSError, ValueError, TypeError):
+            alternatives = []
+        exclude = {previous_route} if attempts and previous_route and alternatives else set()
+        signature = _writer_signature(story)
+        _atomic_text(state_path, json.dumps({"attempts": attempts + 1, "route_key": previous_route,
+                     "status": "in_flight"}, ensure_ascii=False))
+        result = _draft_story(root, story, chars=target, recovery=bool(attempts), exclude_routes=exclude)
+        if result.get("ok"):
+            try:
+                quality = lineup_recovery._draft_check(story, result["draft"])
+            except ValueError as exc:
+                result = {"ok": False, "id": slug, "error": str(exc)}
+            else:
+                with edition.assignment_lock(root, stamp):
+                    try:
+                        current, current_record, current_slots = _reserve_snapshot(root, stamp, slug)
+                    except (ValueError, OSError):
+                        current, current_record, current_slots = None, {}, []
+                    if not current or edition.story_digest(current) != digest or current_record.get("draft") is not None:
+                        result = {"ok": False, "id": slug, "code": "obsolete", "error": "备选在写稿期间发生变化，已丢弃成稿"}
+                    elif not any(lineup_recovery._eligible(slot, {"story": current, "draft": result["draft"],
+                                                                  "draft_quality": quality}) for slot in current_slots):
+                        result = {"ok": False, "id": slug, "code": "obsolete", "error": "待补版位在写稿期间已变化，备稿不再适用"}
+                    else:
+                        result.update(story=current, evidence_digest=digest, draft_quality=quality)
+        if result.get("ok") or result.get("code") in {"completion_truncated", "obsolete"} or _service_failure(result):
+            if state:
+                _atomic_text(state_path, json.dumps(state, ensure_ascii=False))
+            else:
+                state_path.unlink(missing_ok=True)
+        if not result.get("ok"):
+            if result.get("code") == "completion_truncated":
+                _atomic_text(service_path, json.dumps({"code": "completion_truncated", "id": slug,
+                             "writer_signature": signature}, ensure_ascii=False))
+            elif result.get("code") != "obsolete" and not _service_failure(result):
+                _atomic_text(state_path, json.dumps({"attempts": attempts + 1,
+                             "route_key": result.get("route_key") or previous_route,
+                             "last_error": result.get("error") or "copy failed", "last_code": result.get("code") or ""}, ensure_ascii=False))
+                if attempts + 1 >= 2:
+                    result.update(cause=result.get("code") or "", code="replace_story", action="备选写手与改派均未达标，请换其他备选。")
+        return result
+
+
+def _write_copy(
+    root: Path, stamp: str, slug: str, title: str, line: str, kind: str,
+    source_path: str, chars: int | None = None, minimum_chars: int = 0, recovery: bool = False,
+    exclude_routes: set[str] | None = None,
+) -> dict:
+    """Write only a selected, validated evidence record; never read raw materials."""
+    try:
+        story = edition.load_evidence(root, stamp).get(slug)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    if not story:
+        return {"ok": False, "error": "稿件不在已选证据中", "id": slug}
+    result = _draft_story(root, story, chars=chars, minimum_chars=minimum_chars,
+                          recovery=recovery, exclude_routes=exclude_routes)
+    if not result.get("ok"):
+        return result
+    path = root / "desk" / "稿件" / stamp / f"{slug}.md"
     with edition.assignment_lock(root, stamp):
         try:
             latest = edition.load_evidence(root, stamp).get(slug)
@@ -370,9 +533,9 @@ def _write_copy(
         if not latest or edition.story_digest(latest) != edition.story_digest(story):
             return {"ok": False, "id": slug, "code": "obsolete",
                     "error": "入选稿件或证据在写稿期间发生变化，已拒绝保存；请读取最新选稿"}
-        _atomic_text(path, md)
-    return {"ok": True, "id": slug, "path": str(path.relative_to(root)).replace("\\", "/"),
-            "hed": hed, "line": line, "kind": kind, "chars": n, "target": target, "via": via, "quality": quality}
+        _atomic_text(path, result.pop("draft"))
+    result["path"] = str(path.relative_to(root)).replace("\\", "/")
+    return result
 
 
 def _kind_from_stem(stem: str) -> str:
@@ -539,6 +702,8 @@ def _writer_signature(story: dict) -> str:
 
 
 def _service_failure(result: dict) -> bool:
+    if result.get("code") == "reassignment_denied":
+        return False
     # An endpoint that produced an empty or malformed completion is a per-story
     # failure; connection, authentication, HTTP and configuration failures stop
     # this invocation so we do not repeat the same outage for every story.
@@ -640,8 +805,10 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                     else:
                         migration_blocked = True
                 if rounds >= 2 or migration_blocked:
-                    deferred.append({"ok": False, "id": sid, "error": ("旧稿写手或另一端点不可确认，须撤稿或换题" if migration_blocked else "写手与改派均未满足约稿，须撤稿或换题"),
-                                     "code": "replace_story", "evidence": _evidence_status(st),
+                    deferred.append({"ok": False, "id": sid, "error": ("旧稿写手或另一端点不可确认，须撤稿或换题" if migration_blocked else
+                                     "改派端点无权访问，须撤稿或换题" if assigned.get("last_code") == "reassignment_denied" else
+                                     "写手与改派均未满足约稿，须撤稿或换题"),
+                                     "code": "replace_story", "cause": assigned.get("last_code") or "", "evidence": _evidence_status(st),
                                      "attempts": rounds, "deferred": True,
                                      "action": "停止该稿重试，优先征用同刊已完成且符合重稿条件的稿件；没有则换题并重新预算。"})
                 else:
@@ -673,7 +840,8 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
         candidates = [sid for sid in quality["heavy_ids"] if assignment(sid).get("attempts", 0) < 2]
         return [{"id": row["id"], "reason": row["error"],
                  "preferred_candidates": [sid for sid in candidates if sid != row["id"]],
-                 "action": row["action"]} for row in deferred if row.get("code") == "replace_story"]
+                 "action": row["action"], "cause": row.get("cause") or ""}
+                for row in deferred if row.get("code") == "replace_story"]
 
     packed = pack(root, stamp)
     available, deferred = jobs(packed)
@@ -695,7 +863,7 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
     except (OSError, ValueError):
         service = {}
     if isinstance(service, dict) and service.get("code") == "completion_truncated":
-        original = stories.get(service.get("id"))
+        original = stories.get(service.get("id")) or _service_story(root, stamp, service.get("id"))
         if original and service.get("writer_signature") == _writer_signature(original):
             return {"ok": False, "date": stamp, "code": "completion_truncated", "continue": False,
                     "error": "写稿端点输出达到长度上限，暂停该共因故障下的逐稿重试",
@@ -753,7 +921,7 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
             if not service_failed and mode == "draft":
                 _atomic_text(failure_dir / f"{sid}.assignment.json", json.dumps({
                     "attempts": attempts + 1, "route_key": one.get("route_key") or previous_route,
-                    "last_error": one.get("error") or "copy failed"}, ensure_ascii=False))
+                    "last_error": one.get("error") or "copy failed", "last_code": one.get("code") or ""}, ensure_ascii=False))
             if not service_failed:
                 if mode == "volume":
                     _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,

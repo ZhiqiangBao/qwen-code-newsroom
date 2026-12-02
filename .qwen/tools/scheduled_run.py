@@ -241,6 +241,7 @@ def _read_editor_events(pipe, log, disconnected: threading.Event, activity: Edit
     # Tool results can contain entire screenshots. Keep diagnostics without a
     # second copy of those images, article text, or source documents on disk.
     limit = 65536
+    tool_calls: dict[str, str] = {}
     while line := pipe.readline(limit):
         if not line.endswith(b"\n") and len(line) == limit:
             while line and not line.endswith(b"\n"):
@@ -254,8 +255,26 @@ def _read_editor_events(pipe, log, disconnected: threading.Event, activity: Edit
             continue
         if activity:
             activity.observe(event)
-        if _desk_tool_unavailable(event):
+        message = event.get("message") or {}
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if isinstance(blocks, list) and event.get("type") == "assistant":
+            for block in blocks:
+                if (isinstance(block, dict) and block.get("type") == "tool_use"
+                        and isinstance(block.get("id"), str) and isinstance(block.get("name"), str)):
+                    tool_calls[block["id"]] = block["name"]
+        failures = _desk_tool_unavailable(event, tool_calls)
+        for failure in failures:
+            log.write(json.dumps({"type": "desk_failure", **failure}, ensure_ascii=True).encode("ascii") + b"\n")
+            log.flush()
             disconnected.set()
+        if isinstance(blocks, list) and event.get("type") == "user":
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    name = tool_calls.pop(block.get("tool_use_id"), "")
+                    if re.fullmatch(r"[A-Za-z0-9_]{1,120}", name):
+                        log.write(json.dumps({"type": "tool_result", "tool": name,
+                                              "is_error": block.get("is_error") is True}).encode("ascii") + b"\n")
+                        log.flush()
         if event.get("type") == "system" and event.get("subtype") == "init":
             servers = event.get("mcp_servers", [])
             desk = next((s for s in servers if isinstance(s, dict) and s.get("name") == "desk"), {})
@@ -273,47 +292,47 @@ def _read_editor_events(pipe, log, disconnected: threading.Event, activity: Edit
             log.flush()
 
 
-def _desk_tool_unavailable(event: dict) -> bool:
-    """Recognize stale desk approval/connection errors without saving tool text."""
+def _desk_tool_unavailable(event: dict, tool_calls: dict[str, str] | None = None) -> list[dict]:
+    """Classify only failed results correlated to an actual desk tool call."""
     if event.get("type") != "user":
-        return False
+        return []
     message = event.get("message")
     blocks = message.get("content") if isinstance(message, dict) else None
     if not isinstance(blocks, list):
-        return False
-
-    chunks: list[str] = []
-    saw_tool_result = False
-
-    def collect(value, depth: int = 0) -> None:
-        if depth > 5 or len(chunks) >= 32:
-            return
-        if isinstance(value, str):
-            chunks.append(value[:4096])
-        elif isinstance(value, list):
-            for child in value:
-                collect(child, depth + 1)
-        elif isinstance(value, dict):
-            for key in ("text", "content", "message", "error", "details"):
-                if key in value:
-                    collect(value[key], depth + 1)
-
+        return []
+    failures = []
     for block in blocks:
-        if not isinstance(block, dict) or block.get("type") != "tool_result":
+        if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error") is not True:
             continue
-        saw_tool_result = True
-        collect(block.get("content"))
-        collect(block.get("message"))
-        collect(block.get("error"))
-    if not saw_tool_result:
-        return False
-    text = " ".join(chunks).casefold()
-    if "desk" not in text or not any(marker in text for marker in ("mcp", "server", "tool")):
-        return False
-    approval = "awaiting approval" in text or ("approval" in text and "not loaded" in text)
-    unloaded = "tools are not loaded" in text or "tools not loaded" in text or "tools have not been loaded" in text
-    closed = "connection closed" in text or "connection is closed" in text or "server connection closed" in text
-    return approval or unloaded or (closed and "connection" in text)
+        name = (tool_calls or {}).get(block.get("tool_use_id"), "")
+        if not name.startswith("mcp__desk__"):
+            continue
+        chunks: list[str] = []
+        def collect(value, depth=0):
+            if depth > 5 or len(chunks) >= 32:
+                return
+            if isinstance(value, str):
+                chunks.append(value[:4096])
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child, depth + 1)
+            elif isinstance(value, dict):
+                for key in ("text", "content", "message", "error", "details", "code"):
+                    if key in value:
+                        collect(value[key], depth + 1)
+        for key in ("content", "message", "error"):
+            collect(block.get(key))
+        text = " ".join(chunks).casefold()
+        if "awaiting approval" in text or ("approval" in text and "not loaded" in text):
+            reason = "approval_pending"
+        elif any(marker in text for marker in ("tools are not loaded", "tools not loaded", "tools have not been loaded")):
+            reason = "tools_unloaded"
+        elif any(marker in text for marker in ("connection closed", "connection is closed", "server connection closed")):
+            reason = "connection_closed"
+        else:
+            continue
+        failures.append({"tool": name, "reason": reason})
+    return failures
 
 
 def command(argv: list[str], journal: Journal, name: str, timeout: float,
@@ -755,7 +774,9 @@ def _failed_layout_result(stamp: str) -> str:
     candidate = folder / "候选"
     receipt_path = folder / "layout.json"
     try:
-        if receipt_path.stat().st_mtime_ns < (ROOT / ".qwen" / "tools" / "review.py").stat().st_mtime_ns:
+        checked_at = receipt_path.stat().st_mtime_ns
+        if any(checked_at < (ROOT / ".qwen" / "tools" / name).stat().st_mtime_ns
+               for name in ("review.py", "issue_quality.py", "publish.py")):
             return ""
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         manifest = json.loads((candidate / "manifest.json").read_text(encoding="utf-8"))

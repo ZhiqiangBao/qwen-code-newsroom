@@ -1190,9 +1190,11 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
     fit_layout_stalled = _fit_layout_stalls(stamp)
     turn = 0
     while deadline - time.monotonic() >= 210:
+        progress_before = editorial_progress(stamp)
         shrink_plan = _pure_shortening_plan(reason) if stage == "rebudget" else None
         if shrink_plan:
-            fit_plan, fit_condition = shrink_plan
+            fit_plan, projection_key = shrink_plan
+            fit_condition = hashlib.sha256(_stable_json((projection_key, progress_before)).encode("utf-8")).hexdigest()
             used = fit_layout_attempts.get(fit_condition, 0)
             if fit_condition not in fit_layout_stalled and used < 2:
                 remaining = int(deadline - time.monotonic())
@@ -1272,7 +1274,6 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                                      "instructions": "该数值条件此前已因待补证、无可行投影或写手故障停止自动修订；由采访或版面编辑处理，不重复调用。"},
                                     ensure_ascii=False)
         turn += 1
-        progress_before = editorial_progress(stamp)
         state = (stage, reason, progress_before)
         alternate = _claim_editorial_state(attempts_by_state, stage, reason, progress_before)
         if alternate is None:
@@ -1313,6 +1314,12 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                        "有新事实则更新对应证据与篇幅，使用 copy_lineup 对该篇返工；证据不足则用本期其他已核备稿调整阵容。"
                        "若待办注明 fit-layout 数值条件已失败、待补证或达到两轮上限，不要重放同条件；先处理新证据或重新核验整刊分版。"
                        "保留其他已成稿、快讯与独版重稿。再次 pack 得到 pagination.ok 后把 pages 移交排版工位。")
+        if stage == "makeup":
+            pending_layout = ROOT / ".qwen" / "tmp" / f"pending-layout-{stamp}.json"
+            if pending_layout.is_file():
+                prompt += (f"\n发现本刊待恢复版式记录 {pending_layout.relative_to(ROOT).as_posix()}。先重新 pack 并核对其中稿号与当前入选阵容、"
+                           "实际篇幅/版数、每版正文和全部图片的来源及使用依据；全部匹配才按记录调用正式 put 提交 pages 与 figures。"
+                           "不匹配时只修受影响的稿件或图位，不另起整刊；随后必须重新 compose、prepare、review 和全部独立签样。")
         remaining = int(deadline - time.monotonic())
         command_budget = min(45 * 60, max(1, remaining - 120))
         handoff_drain = min(3600, max(0, hard_deadline - time.monotonic() - command_budget))
@@ -1445,7 +1452,7 @@ def old_candidates(stamp: str) -> list[str]:
     return [name for _, name in sorted(candidates)]
 
 
-def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
+def run_one(args, stamp: str, mode: str, seconds: int, hard_deadline: float | None = None) -> dict:
     journal = Journal(stamp, mode)
     try:
         with (nullcontext() if mode == "check" else edition_lock(stamp)):
@@ -1454,7 +1461,11 @@ def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
                     reconcile_interrupted(journal, stamp)
                     journal.record("startup", lock_acquired=True)
                 journal.record("startup", attempt=1, process_exit=None)
-                deadline = time.monotonic() + seconds
+                started = time.monotonic()
+                if mode == "candidate":
+                    deadline, hard_deadline = _candidate_deadlines(started, seconds, hard_deadline)
+                else:
+                    deadline, hard_deadline = started + seconds, started + seconds + 3600 - 60
                 if mode == "collect":
                     # Historical editions must never acquire today's live sources.
                     if edition.issue_date(stamp) <= now().date():
@@ -1474,14 +1485,16 @@ def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
                     outcome = {"outcome": "dependencies_ready"}
                 else:
                     try:
-                        outcome = candidate(args, journal, stamp, 1, deadline)
+                        outcome = candidate(args, journal, stamp, 1, deadline, hard_deadline)
                     except FailedRun as exc:
                         if not exc.retryable or time.monotonic() + 70 >= deadline:
                             raise
                         journal.record("retry_wait", previous_error=str(exc), retry_delay_seconds=10)
                         time.sleep(10)
-                        outcome = candidate(args, journal, stamp, 2, deadline)
+                        outcome = candidate(args, journal, stamp, 2, deadline, hard_deadline)
                     fingerprint = outcome["fingerprint"]
+                    if time.monotonic() + 190 >= hard_deadline:
+                        raise FailedRun("候选已保存但剩余运行窗口不足以安全投递；保留成品，下次仅接续交付")
                     for attempt in (1, 2):
                         journal.record("delivery", delivery_attempt=attempt)
                         try:
@@ -1490,7 +1503,7 @@ def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
                                 raise FailedRun("交付未完成")
                             break
                         except (OSError, ValueError, FailedRun) as exc:
-                            if attempt == 2 or time.monotonic() + 190 >= deadline:
+                            if attempt == 2 or time.monotonic() + 190 >= hard_deadline:
                                 raise
                             journal.record("retry_wait", previous_error=str(exc), retry_delay_seconds=10)
                             time.sleep(10)
@@ -1513,6 +1526,15 @@ def run_one(args, stamp: str, mode: str, seconds: int) -> dict:
                        exit_code=1 if mode == "check" else 0, error=str(exc), resume="按原周期恢复")
     print(json.dumps({**journal.data, "log": str(journal.path)}, ensure_ascii=True))
     return journal.data
+
+
+def _candidate_deadlines(started: float, seconds: int, shared_hard_deadline: float | None = None) -> tuple[float, float]:
+    issue_deadline = started + seconds
+    run_hard_deadline = issue_deadline + 3600 - 60
+    if shared_hard_deadline is not None:
+        issue_deadline = min(issue_deadline, shared_hard_deadline)
+        run_hard_deadline = min(run_hard_deadline, shared_hard_deadline)
+    return issue_deadline, run_hard_deadline
 
 
 def deliver_last_reviewed(stamp: str, deadline: float) -> None:
@@ -1564,13 +1586,14 @@ def main() -> int:
         result = run_one(args, stamp, args.mode, 25 * 60)
         return result["exit_code"]
     # Give the current issue the first opportunity and one oldest pending issue
-    # the second. Each has a separate deadline and edition lock.
-    deadline = time.monotonic() + 4 * 60 * 60
+    # the second. Their issue windows are separate, but they share this hard deadline.
+    hard_deadline = time.monotonic() + 5 * 60 * 60 - 120
     old = old_candidates(stamp)[:1]
-    current = run_one(args, stamp, "candidate", (110 if old else 235) * 60)
-    older = run_one(args, old[0], "candidate", 110 * 60) if old else None
+    current = run_one(args, stamp, "candidate", (110 if old else 235) * 60, hard_deadline)
+    older = (run_one(args, old[0], "candidate", 110 * 60, hard_deadline)
+             if old and time.monotonic() + 210 < hard_deadline else None)
     if current.get("status") == "deferred" and (not older or older.get("status") != "succeeded"):
-        deliver_last_reviewed(stamp, deadline)
+        deliver_last_reviewed(stamp, hard_deadline)
     return 0
 
 

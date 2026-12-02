@@ -965,7 +965,8 @@ def editorial_progress(stamp: str, root: Path = ROOT) -> str:
         progress["source_report"] = [(story.get("id"), story.get("status"),
                                       [(fact.get("number"), fact.get("status")) for fact in story.get("facts", [])])
                                      for story in report.get("stories", [])]
-    for folder in (root / "desk" / "版式", root / "desk" / "版面" / stamp):
+    for folder in (root / "desk" / "版式", root / "desk" / "版面" / stamp,
+                   root / "desk" / "校对" / stamp / "稿件预审"):
         if folder.is_dir():
             for path in folder.glob("*.json"):
                 if path.is_file() and not path.name.endswith(".预排.json"):
@@ -1662,7 +1663,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
             raise FailedRun(f"{stage} 本轮协作时段已用尽且没有可核验进展：{reason}")
         if alternate and state == (stage, reason, progress_after):
             raise FailedRun(f"{stage} 替代路径仍受阻：{reason}", process_exit=code)
-        raise FailedRun(f"本轮时间已用尽，从 {stage} 继续：{reason}")
+    raise FailedRun(f"本轮时间已用尽，从 {stage} 继续：{reason}")
 
 
 def pending_path(stamp: str, mode: str) -> Path:

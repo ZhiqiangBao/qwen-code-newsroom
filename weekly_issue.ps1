@@ -19,81 +19,64 @@ if (-not $PythonPath) {
     $PythonPath = (Get-Command python.exe -ErrorAction Stop).Source
 }
 
-$mode = 'candidate'
-if ($CollectOnly) { $mode = 'collect' }
-if ($Check) { $mode = 'check' }
-$runArgs = @('-B', (Join-Path $PSScriptRoot '.qwen/tools/scheduled_run.py'), '--mode', $mode)
-if ($Date) { $runArgs += @('--date', $Date) }
-
-if (-not $CollectOnly) {
-    if (-not $NodePath) {
-        $NodePath = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
+if ($CollectOnly -or $Check) {
+    $mode = if ($CollectOnly) { 'collect' } else { 'check' }
+    $runArgs = @('-B', (Join-Path $PSScriptRoot '.qwen/tools/scheduled_run.py'), '--mode', $mode)
+    if ($Date) { $runArgs += @('--date', $Date) }
+    if ($CollectOnly) {
+        & $PythonPath @runArgs
+        exit $LASTEXITCODE
     }
-    if (-not $QwenCli) {
-        $qwenShim = Get-Command qwen -ErrorAction SilentlyContinue
-        if ($qwenShim -and $qwenShim.Source) {
-            $qwenPackage = Join-Path (Split-Path -Parent $qwenShim.Source) '../@qwen-code/qwen-code/cli-entry.js'
-            if (Test-Path -LiteralPath $qwenPackage -PathType Leaf) {
-                $QwenCli = (Resolve-Path -LiteralPath $qwenPackage).ProviderPath
-            }
-        }
-    }
-    if (-not $WriterConfig) {
-        $WriterConfig = $env:MONDAY_TIMES_WRITER_CONFIG
-    }
-    if (-not $WriterConfig) {
-        $WriterConfig = Join-Path $PSScriptRoot '.qwen/tools/writer.json'
-    }
-    if ($NodePath) { $runArgs += @('--node', $NodePath) }
-    if ($QwenCli) { $runArgs += @('--qwen-cli', $QwenCli) }
-    if ($WriterConfig) { $runArgs += @('--writer-config', $WriterConfig) }
 }
 
-function Resume-PendingWeeklyIssue {
-    # The daily collector keeps its own exit status. A resume uses the already
-    # installed weekly task and its independent five-hour budget and lock.
-    $now = Get-Date
-    $daysSinceMonday = (([int]$now.DayOfWeek + 6) % 7)
-    $monday = $now.Date.AddDays(-$daysSinceMonday)
-    $stamp = $monday.ToString('yyyy-MM-dd')
-    $issue = Join-Path (Join-Path $PSScriptRoot 'schedule') $stamp
-    $pendingPath = Join-Path $issue 'candidate-pending.json'
-    if (-not (Test-Path -LiteralPath $pendingPath -PathType Leaf)) { return }
-    $task = Get-ScheduledTask -TaskName 'MondayTimes' -TaskPath '\' -ErrorAction Stop
-    if ($task.State -ne 'Ready') { return }
-    $arguments = [string]$task.Actions[0].Arguments
-    $wrapper = Join-Path $PSScriptRoot 'weekly_issue.ps1'
-    if (-not $arguments.Contains($wrapper) -or $arguments -match '(?i)(?:^|\s)-(?:Date|CollectOnly|Check)(?:\s|$)') { return }
-    $info = Get-ScheduledTaskInfo -TaskName 'MondayTimes' -TaskPath '\' -ErrorAction Stop
-    $lastRun = [datetime]$info.LastRunTime
-    if ($lastRun -lt $monday -or $lastRun -gt $now) { return }
-    $pending = Get-Content -LiteralPath $pendingPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($pending.edition -ne $stamp -or $pending.mode -ne 'candidate' -or -not $pending.updated_at) { return }
-    $pendingTime = ([datetimeoffset]::Parse([string]$pending.updated_at)).LocalDateTime
-    $officialRun = $null
-    $deliveredAfterPending = $false
-    foreach ($file in @(Get-ChildItem -LiteralPath $issue -Filter 'run.json' -Recurse -File -ErrorAction Stop)) {
-        try {
-            $run = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($run.edition -ne $stamp -or $run.mode -ne 'candidate' -or -not $run.started_at) { continue }
-            $started = ([datetimeoffset]::Parse([string]$run.started_at)).LocalDateTime
-            if ($run.lock_acquired -eq $true -and $run.owner_pid -and $run.owner_identity -and
-                [math]::Abs(($started - $lastRun).TotalSeconds) -le 120 -and $pendingTime -ge $started) {
-                $officialRun = $run
-            }
-            if ($run.status -eq 'succeeded' -and $run.outcome -eq 'delivered' -and $run.github -and $run.desktop -and $run.updated_at) {
-                $finished = ([datetimeoffset]::Parse([string]$run.updated_at)).LocalDateTime
-                if ($finished -ge $pendingTime) { $deliveredAfterPending = $true }
-            }
-        } catch { continue }
-    }
-    if (-not $officialRun -or $deliveredAfterPending) { return }
-    Start-ScheduledTask -TaskName 'MondayTimes' -TaskPath '\' -ErrorAction Stop
+if (-not $NodePath) {
+    $NodePath = (Get-Command node.exe -ErrorAction Stop).Source
+}
+if (-not $QwenCli) {
+    $qwenShim = Get-Command qwen -ErrorAction Stop
+    $qwenPackage = Join-Path (Split-Path -Parent $qwenShim.Source) '../@qwen-code/qwen-code/cli-entry.js'
+    $QwenCli = (Resolve-Path -LiteralPath $qwenPackage -ErrorAction Stop).ProviderPath
+}
+if (-not $WriterConfig) { $WriterConfig = $env:MONDAY_TIMES_WRITER_CONFIG }
+if (-not $WriterConfig) { $WriterConfig = Join-Path $PSScriptRoot '.qwen/tools/writer.json' }
+
+if ($Check) {
+    $runArgs += @('--node', $NodePath, '--qwen-cli', $QwenCli, '--writer-config', $WriterConfig)
+    & $PythonPath @runArgs
+    exit $LASTEXITCODE
 }
 
-& $PythonPath @runArgs
-$runExitCode = $LASTEXITCODE
-if ($CollectOnly -and -not $Date) {
-    try { Resume-PendingWeeklyIssue } catch { Write-Verbose "Weekly resume not started: $($_.Exception.Message)" }
+if ($Date) {
+    $stamp = [datetime]::ParseExact($Date, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture).ToString('yyyy-MM-dd')
+} else {
+    $today = (Get-Date).Date
+    $stamp = $today.AddDays(-(([int]$today.DayOfWeek + 6) % 7)).ToString('yyyy-MM-dd')
 }
-exit $runExitCode
+
+$env:MONDAY_TIMES_WRITER_CONFIG = [System.IO.Path]::GetFullPath($WriterConfig)
+$env:Path = (Split-Path -Parent $PythonPath) + [System.IO.Path]::PathSeparator + $env:Path
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
+$runDir = Join-Path $PSScriptRoot ('schedule/{0}/{1}-qwen-{2}' -f $stamp, (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID)
+New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+$log = Join-Path $runDir 'qwen.log'
+$prompt = "Issue date: $stamp" + [Environment]::NewLine + (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'weekly_prompt.txt') -Raw -Encoding UTF8)
+
+# Windows PowerShell represents native stderr as error records when merged.
+$ErrorActionPreference = 'Continue'
+& $NodePath $QwenCli -p $prompt --approval-mode auto-edit --allowed-mcp-server-names desk --max-wall-time 4h --output-format stream-json 2>&1 |
+    ForEach-Object { $_.ToString() } | Out-File -LiteralPath $log -Encoding utf8
+$qwenExit = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+"qwen_exit=$qwenExit" | Add-Content -LiteralPath $log -Encoding utf8
+Write-Output $log
+if ($qwenExit -ne 0) { exit $qwenExit }
+
+$deliveryLog = Join-Path $runDir 'delivery.json'
+& $PythonPath -B (Join-Path $PSScriptRoot '.qwen/tools/delivery.py') --date $stamp |
+    Out-File -LiteralPath $deliveryLog -Encoding utf8
+$deliveryExit = $LASTEXITCODE
+Write-Output $deliveryLog
+exit $deliveryExit

@@ -1779,35 +1779,6 @@ def set_pending(stamp: str, mode: str, reason: str, stage: str = "startup") -> N
     os.replace(tmp, path)
 
 
-def old_candidates(stamp: str) -> list[str]:
-    folder = ROOT / "schedule"
-    if not folder.is_dir():
-        return []
-    candidates = []
-    for issue in folder.iterdir():
-        if not issue.is_dir() or issue.name >= stamp:
-            continue
-        pending = issue / "candidate-pending.json"
-        history = []
-        for path in issue.glob('*/run.json'):
-            try:
-                record = json.loads(path.read_text(encoding='utf-8'))
-                if record.get('mode') in {'candidate', 'delivery_fallback'}:
-                    history.append((path.stat().st_mtime_ns, record))
-            except (OSError, ValueError, TypeError):
-                continue
-        last_time, last = max(history, key=lambda item: item[0]) if history else (0, {})
-        delivered = (last.get('status') == 'succeeded' and last.get('outcome') == 'delivered'
-                     and bool(last.get('github')) and bool(last.get('desktop')))
-        if pending.is_file():
-            pending_time = pending.stat().st_mtime_ns
-            if not delivered or pending_time > last_time:
-                candidates.append((pending_time, issue.name))
-        elif history and not delivered:
-            candidates.append((last_time, issue.name))
-    return [name for _, name in sorted(candidates)]
-
-
 def review_reading_proof(journal: Journal, stamp: str, current: dict) -> dict | None:
     """Measure the saved reading proof separately; it never creates a receipt."""
     import review
@@ -2036,41 +2007,10 @@ def _candidate_deadlines(started: float, seconds: int, shared_hard_deadline: flo
     return issue_deadline, run_hard_deadline
 
 
-def deliver_last_reviewed(stamp: str, deadline: float) -> None:
-    """Walk back to the newest verifiable issue. Never label it as this edition."""
-    proofs = sorted((ROOT / "desk" / "版面").glob("*/终审.json"),
-                    key=lambda path: path.parent.name, reverse=True)
-    for proof in proofs:
-        previous = proof.parent.name
-        if previous >= stamp:
-            continue
-        if time.monotonic() + 180 >= deadline:
-            return
-        journal = Journal(previous, "delivery_fallback")
-        try:
-            with edition_lock(previous):
-                result = publish.final_status(ROOT, previous)
-                if not result.get("ok"):
-                    raise FailedRun(result.get("error") or "终审已失效")
-                journal.record("delivery")
-                result = delivery.deliver(ROOT, previous, result["fingerprint"])
-                if result.get("outcome") != "delivered":
-                    raise OSError("历史成品补投未完成")
-                pending_path(previous, "candidate").unlink(missing_ok=True)
-                journal.record("complete", "succeeded", exit_code=0, **result)
-        except FailedRun as exc:
-            journal.record("review", "deferred", exit_code=0, error=str(exc), resume="继续回查较早的有效成品")
-        except (OSError, ValueError) as exc:
-            journal.record("delivery", "deferred", exit_code=0, error=str(exc), resume="下次从该成品补投")
-        print(json.dumps({**journal.data, "log": str(journal.path)}, ensure_ascii=True))
-        if journal.data["stage"] != "review":
-            return
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="星期时报定时任务")
     parser.add_argument("--date")
-    parser.add_argument("--mode", choices=("collect", "candidate", "check", "layout"), default="candidate")
+    parser.add_argument("--mode", choices=("collect", "check", "layout"), required=True)
     parser.add_argument("--node")
     parser.add_argument("--qwen-cli")
     parser.add_argument("--writer-config")
@@ -2081,19 +2021,7 @@ def main() -> int:
     os.environ["PYTHONUTF8"] = "1"
     os.environ["PYTHONIOENCODING"] = "utf-8"
     os.environ["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
-    if args.mode != "candidate":
-        result = run_one(args, stamp, args.mode, 25 * 60)
-        return result["exit_code"]
-    # Give the current issue the first opportunity and one oldest pending issue
-    # the second. Their issue windows are separate, but they share this hard deadline.
-    hard_deadline = time.monotonic() + 5 * 60 * 60 - 120
-    old = old_candidates(stamp)[:1]
-    current = run_one(args, stamp, "candidate", (110 if old else 235) * 60, hard_deadline)
-    older = (run_one(args, old[0], "candidate", 110 * 60, hard_deadline)
-             if old and time.monotonic() + 210 < hard_deadline else None)
-    if current.get("status") == "deferred" and (not older or older.get("status") != "succeeded"):
-        deliver_last_reviewed(stamp, hard_deadline)
-    return 0
+    return run_one(args, stamp, args.mode, 25 * 60)["exit_code"]
 
 
 if __name__ == "__main__":

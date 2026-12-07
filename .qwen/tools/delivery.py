@@ -1,6 +1,8 @@
 """Deliver a signed edition to the existing Windows shortcut and the project's Pages site."""
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import re
 import subprocess
@@ -141,11 +143,13 @@ def _verify_web(revision: str, expected: dict[str, bytes]) -> None:
             time.sleep(min(5, max(0, deadline - time.monotonic())))
 
 
-def deliver(root: Path, stamp: str, fingerprint: str) -> dict:
+def deliver(root: Path, stamp: str, fingerprint: str | None = None) -> dict:
     root = root.resolve()
     checked = publish.final_status(root, stamp)
     if not checked.get('ok'):
         raise ValueError(checked.get('error') or '缺少同版终审')
+    if fingerprint is None:
+        fingerprint = checked["fingerprint"]
     verified, files, _, _ = publish._reviewed_candidate(
         root, stamp, check_inputs=True, legacy=checked.get("legacy_published") is True)
     if fingerprint != verified:
@@ -185,3 +189,23 @@ def deliver(root: Path, stamp: str, fingerprint: str) -> dict:
     return {"outcome": "delivered", "fingerprint": verified, "commit": revision,
             "github": SITE + archive, "github_home": SITE, "desktop": str(desktop / archive),
             "desktop_latest": str(opened), "latest_edition": latest}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Deliver the signed candidate for one edition.")
+    parser.add_argument("--date", required=True)
+    args = parser.parse_args()
+    import edition
+
+    try:
+        stamp = edition.issue_date(args.date).isoformat()
+        result = deliver(Path(__file__).resolve().parents[2], stamp)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"outcome": "not_delivered", "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

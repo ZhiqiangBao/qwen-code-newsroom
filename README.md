@@ -45,11 +45,10 @@ Qwen 将本地编辑台授权绑定到运行目录及 `desk` 的具体配置。�
 使用运行任务的账户为当前检出批准 `desk`。Qwen 将批准绑定到该目录与服务器配置。预检返回 `dependencies_ready` 后再注册。机器使用中国标准时间，两项任务都依赖注册账户的现有登录会话。
 
 - `MondayTimesCollect` 每日 20:00 为下一刊期采集资料。在 `run.json` 查 `materials_added`（本次新增）、`materials_total`（本期累计）及 `materials_path`（资料文件）。`no_items` 表示本次无新增，`degraded` 表示找到线索但整期尚无可用正文。
-- `MondayTimes` 每周一 00:00 用前七天积累的资料选题、编稿、配图并生成候选。补跑过去刊期时，选题台只读该期已存线索和行情，取材工位按入选题目核实原件。已有文件、证据与量尺回执一致的候选时，直接复用该候选。已有当期版式时，先用保存的稿件重新拼版、打包和量尺；有待修项时，主编从对应稿件或版位接手。重排沿用 `desk/版式/YYYY-MM-DD.css` 中的当期样式，无当期样式时使用通用样式。
+- `MondayTimes` 每周一 00:00 启动一次无头 Qwen Code。它只编制这次启动指定的刊期，并按[主编规程](rules/editor.md)使用本期已保存的素材。
+- 出报记录在 `schedule/<刊期>/<运行目录>/qwen.log`。Qwen 正常退出后，投递工具复核本期同指纹终审并将结果写入 `delivery.json`。两处发行入口均回查成功才算交付。
+- 本期未完成时，在日志中查看失败原因。要续做某一期，从运行目录显式执行 `.\weekly_issue.ps1 -Date YYYY-MM-DD`。当日采集任务的状态与日志独立记录。
 
-每次运行都有独立的 `schedule/<刊期>/<运行目录>/run.json`，记录刊期、阶段、状态和已保存进度，详细输出在同目录日志。受阻时 `deferred` 和 `error` 说明原因，待接续信息保存在 `schedule/<刊期>/candidate-pending.json`；后续周期继续处理。跨周补跑可用 `-Date` 指定原刊期。采集待办使用 `collect-pending.json`。
-
-`candidate_ready` 或 `reused` 表示有可打开的候选，不表示已发行。独立终审工位核对同指纹回执及实际逐版校样，自动投递并回查 GitHub 和桌面日报；两处均正确才算交付。问题按[处理策略](rules/处理策略.md)接续。
 
 ## 核准发行
 

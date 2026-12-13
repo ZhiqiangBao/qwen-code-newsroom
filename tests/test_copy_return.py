@@ -68,6 +68,17 @@ class CopyReturn(unittest.TestCase):
         self.assertFalse((archived.parent.parent / 'sample.md').exists())
         self.assert_original_return(writer.call_args_list[1], first)
 
+    def test_revision_identifies_added_facts_and_net_space(self):
+        old = self.story['facts'][0]
+        self.story['facts'].append(dict(old, text='新增事实'))
+        with patch.object(api, 'complete', return_value=self.response('文' * 520)) as writer:
+            result = copywrite._draft_story(self.root, self.story, minimum_chars=500, maximum_chars=600,
+                                            prior_body='文' * 461, prior_facts={old['text']})
+        self.assertTrue(result['ok'], result)
+        prompt = writer.call_args.args[0][-1]['content']
+        self.assertIn('净增 39–139 字', prompt)
+        self.assertIn('新增事实编号 2，', prompt)
+
     def test_long_copy_uses_inner_page_count_including_words_and_numbers(self):
         import lineup_recovery
         story = dict(self.story, kind='分析', target_chars=2700)

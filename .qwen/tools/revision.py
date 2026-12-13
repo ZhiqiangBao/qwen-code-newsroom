@@ -352,7 +352,8 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                                         recovery=True, allow_short_analysis=allow_short,
                                         exclude_routes=exclude, preferred_route=primary,
                                         editorial_feedback="\n".join(issues), return_path=return_path,
-                                        maximum_chars=max_chars, prior_body=prior_body)
+                                        maximum_chars=max_chars, prior_body=prior_body,
+                                        prior_facts={f["text"] for f in old["facts"]})
         def record_failure(feedback: str) -> None:
             # Only persist feedback while the original assignment and draft are unchanged.
             with edition.assignment_lock(root, stamp):

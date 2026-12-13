@@ -571,6 +571,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                  recovery: bool = False, exclude_routes: set[str] | None = None,
                  *, allow_short_analysis: bool = False, maximum_chars: int | None = None,
                  prior_body: str | None = None, return_path: Path | None = None,
+                 prior_facts: set[str] | None = None,
                  editorial_feedback: str = "", preferred_route: str = "") -> dict:
     """Generate from a validated single evidence record without writing a file."""
     slug = story["id"]
@@ -627,6 +628,14 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             user += (f"\n原正文 {count_chars(prior_body)} 字。以下旧正文仅作结构与篇幅参照，"
                      "只能保留现有证据表中可核的事实；证据不支持的内容删除，不把旧稿当新增来源。"
                      "按实际范围缩写或扩写，不重复、不编造、不凑字。\n旧正文：\n" + prior_body)
+            deficit = minimum_chars - count_chars(prior_body)
+            if deficit > 0 and maximum_chars is not None:
+                added = [str(f["_original_index"]) for f in story["facts"]
+                         if prior_facts is not None and f["text"] not in prior_facts]
+                if added:
+                    user += "\n本轮证据表新增事实编号 " + "、".join(added) + "，请优先核对有无尚未报道的细节。"
+                user += (f"\n在保留可核内容的基础上，需净增 {deficit}–{maximum_chars - count_chars(prior_body)} 字。"
+                         "结合本轮证据逐段补充确有信息增量的细节，避免照抄原稿或重复同一事实。材料不足时如实退回。输出完整修订稿。")
     if editorial_feedback:
         user += "\n编辑退修意见（逐项处理，保留有证据支持的原稿内容）：\n" + editorial_feedback
     messages = [{"role": "system", "content": sys}, {"role": "user", "content": user}]

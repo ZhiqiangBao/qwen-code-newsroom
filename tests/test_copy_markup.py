@@ -30,6 +30,16 @@ class CopyMarkup(unittest.TestCase):
         self.body = '报道中的真实事实保持完整。' * 35
         self.head = f'---\nid: story\nkind: 普通\nline: 科技\nhed: 测试标题\nvia: original\nevidence_digest: {self.digest}\n---\n\n'
 
+    def test_end_credit_keeps_source_but_excludes_internal_paragraph_numbers(self):
+        raw = '甲。（来源：甲报，正文第1、2段）\r\n乙（来源：乙报，正文第4至7段）。\n丙。（来源：丙报，正文末段）'
+        clean, changes = catalog.edit_reader_text(raw)
+        self.assertEqual(clean, '甲。（来源：甲报）\r\n乙（来源：乙报）。\n丙。（来源：丙报）')
+        self.assertEqual([e['code'] for e in changes], ['source_locator'] * 3)
+        self.assertEqual(catalog.edit_reader_text(clean), (clean, []))
+        for unchanged in ('正文第5段说明如下。', '“（来源：甲报，正文第1段）”是原话。',
+                          '见（来源：甲报，正文第1段）和附表。', '（来源：甲报，正文第3段带有更正）'):
+            self.assertEqual(catalog.edit_reader_text(unchanged), (unchanged, []))
+
     def test_safe_edits_preserve_words_links_data_and_explicit_examples(self):
         raw = '正文\n\n**发布时间与核心事实**\n\n模型 `nvidia/Nemotron-Labs-Image-30B-A3B` 发布，增长 20%。\n来源：[原文](https://example.org/a)'
         clean, changes = catalog.edit_reader_text(raw)

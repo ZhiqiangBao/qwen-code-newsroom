@@ -138,6 +138,15 @@ def edit_reader_text(text: str) -> tuple[str, list[dict]]:
         if edited:
             output.append(edited + ending)
     clean = ''.join(output)
+    # Internal paragraph locators belong to the evidence table. Keep the public credit.
+    locator = re.compile(r'（来源：(?P<name>[A-Za-z0-9\u4e00-\u9fff· .-]{2,48})，正文'
+                         r'(?:第[0-9]+(?:[、至][0-9]+)*段|末段)）(?=[。！？!?]?[ \t]*\r?$)', re.M)
+    def public_credit(match):
+        credit = f"（来源：{match.group('name')}）"
+        edits.append({"line": clean.count('\n', 0, match.start()) + 1,
+                      "code": "source_locator", "before": match.group(), "after": credit})
+        return credit
+    clean = locator.sub(public_credit, clean)
     # Preserve the first and last exact, single-source paragraph-end credits.
     # Quoted passages and paragraphs with other attribution are never changed.
     pattern = re.compile(r'（据(?P<source>[A-Za-z0-9\u4e00-\u9fff· .-]{2,32})(?:《[^《》\r\n]{1,160}》)?）(?=[。！？!?]?\s*$)')

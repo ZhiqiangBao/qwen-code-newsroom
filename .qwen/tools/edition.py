@@ -116,7 +116,7 @@ def _check_story(story: dict, start: date, end: date) -> str:
         for key in ("question", "baseline", "limit"):
             _required(story, key)
         if len(facts) < 2 or len(sources) < 2:
-            raise ValueError(f"分析稿缺少可核对的比较材料：{sid}")
+            raise ValueError(f"分析稿 {sid} 须至少有 2 个不同原文链接和 2 条有引用的事实，实际 {len(sources)} 个链接、{len(facts)} 条事实。请核实比较双方各自的原件。")
     if story["risk"] == "high":
         _required(story, "response")
         independent = {source["origin"].strip().casefold() for source in sources.values()

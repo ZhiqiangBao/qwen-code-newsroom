@@ -845,13 +845,23 @@ def cmd_copy(args) -> dict:
             result["plan"] = copywrite._plan_quality(edition.load_evidence(root, stamp))
             result["ok"] = result["quality"]["ok"] and not result["recovery"].get("open_slots")
             copywrite.resume_lineup(root, stamp, result, packed)
-        elif result["recovery"].get("open_slots"):
+        elif (result.get("quality") and not result.get("code") and not getattr(args, "force", False)
+              and (result.get("continue") or not result.get("failures"))):
+            # Scope the writer to one ID, but always choose the next ID from the full issue.
+            copywrite.resume_lineup(root, stamp, result, {"quality": result["quality"]})
+        if result["recovery"].get("open_slots"):
             result["ok"] = False
-            if (getattr(args, "ids", "") and result.get("quality") and not result.get("code")
-                    and not result.get("failures")):
-                copywrite.resume_lineup(root, stamp, result, {"quality": result["quality"]})
-            elif result.get("continue"):
-                result["action"] = "继续整期串行写稿，空缺版位另行补选。"
+        if result.get("continue") and result.get("items") and not result.get("failures"):
+            # The entire per-story report is available through pack; don't resend every
+            # missing story's diagnostics after each successful call.
+            ids = {row.get("id") for row in result["items"]}
+            quality = result["quality"]
+            quality["items"] = [row for row in quality["items"] if row["id"] in ids]
+            quality["actions"] = [row for row in quality.get("actions", []) if row["id"] in ids]
+            quality["errors"] = [e for e in quality["errors"] if not e.endswith("：缺少有效成稿")]
+            quality["scope"] = "本次稿件和全刊汇总，逐篇详情见 pack"
+            result["plan"].pop("items", None)
+            result["plan"].pop("actions", None)
         return result
     missing = [n for n in ("id", "title", "line", "source") if not getattr(args, n, None)]
     if missing:
@@ -916,10 +926,10 @@ def cmd_pack(args) -> dict:
     result["recovery"] = lineup_recovery.status(root, stamp)
     if not result["quality"]["ok"] or result["recovery"].get("open_slots"):
         copywrite.resume_lineup(root, stamp, result, result)
-    if result["recovery"].get("open_slots"):
-        result["page_work"] = page_work.save(root, stamp, result, result["recovery"])
     if result["quality"]["ok"]:
         result["pagination"] = page_work.plan(root, stamp, result)
+    if result["recovery"].get("open_slots") or not result.get("pagination", {}).get("ok"):
+        result["page_work"] = page_work.save(root, stamp, result, result["recovery"])
     return result
 
 
@@ -1044,7 +1054,10 @@ def _write_reserve(root, stamp, sid) -> dict:
     for _ in range(2):
         written = copywrite.write_reserve_copy(root, stamp, sid)
         if written.get("ok") and "draft" in written:
-            return lineup_recovery.reserve(root, stamp, written["story"], written["draft"])
+            placed = lineup_recovery.reserve(root, stamp, written["story"], written["draft"])
+            if placed.get("replacement_id") == sid:
+                (root / "desk" / "稿件" / stamp / ".copy-failures" / f"{sid}.return.json").unlink(missing_ok=True)
+            return placed
         if written.get("code") or copywrite._service_failure(written):
             break
     if written.get("code") == "replace_story":
@@ -1227,12 +1240,55 @@ def cmd_images(args) -> dict:
                 continue
             rel = str(path.relative_to(root)).replace("\\", "/")
             files.append({"path": rel, "name": path.name, "kb": path.stat().st_size // 1024})
-    return {"ok": True, "cmd": "images", "date": stamp, "n": len(files), "files": files}
+    return {"ok": True, "cmd": "images", "date": stamp, "n": len(files), "files": files,
+            "import": "已核实使用条件的官方图片可用 place(date, src=公开 HTTPS 图片直链, name=文件名) 原样取回，保留来源页供核图。"}
+
+
+def _place_public_image(root: Path, stamp: str, url: str, name: str) -> dict:
+    """Only accept static, decodable images from bounded, public HTTPS responses."""
+    import hashlib
+    import io
+    import os
+    from PIL import Image
+    import net
+
+    code, raw, mime = net.get_public(url, timeout=8, https_only=True, max_bytes=12 * 1024 * 1024)
+    if code != 200 or not mime.lower().startswith("image/"):
+        return {"ok": False, "error": "公开直链未返回图片，请核实直链或更换图源", "status": code}
+    try:
+        with Image.open(io.BytesIO(raw), formats=["JPEG", "PNG", "WEBP"]) as image:
+            width, height = image.size
+            if width * height > 32_000_000 or getattr(image, "n_frames", 1) != 1:
+                raise ValueError("图片尺寸过大或不是静态图")
+            image.load()
+            suffix = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}[image.format]
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("图片数据不能安全解码") from exc
+    digest = hashlib.sha256(raw).hexdigest()
+    stem = Path(name).stem if name else digest[:20]
+    if not re.fullmatch(r"[\w-]{1,90}", stem) or getattr(os.path, "isreserved", lambda _: False)(stem + suffix):
+        raise ValueError("请使用简短的图号作为文件名")
+    folder = root / "img" / stamp
+    dest = folder / (stem + suffix)
+    if not dest.resolve().is_relative_to(root.resolve() / "img" / stamp) or dest.is_symlink():
+        raise ValueError("图位路径超出工作目录")
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        with dest.open("xb") as output:
+            output.write(raw)
+    except FileExistsError:
+        if dest.read_bytes() != raw:
+            raise ValueError("已有同名不同图，请另取图号")
+    return {"ok": True, "cmd": "place", "date": stamp, "path": dest.relative_to(root).as_posix(),
+            "width": width, "height": height, "sha256": digest, "kb": len(raw) // 1024,
+            "source": net.last_request().get("final_url", url), "review": "待核来源、许可及实际见报效果"}
 
 
 def cmd_place(args) -> dict:
     stamp = _stamp(args.date)
     root = Path(args.root)
+    if args.src.lower().startswith("https://"):
+        return _place_public_image(root, stamp, args.src, args.name)
     src = Path(args.src)
     name = (args.name or src.name).replace("\\", "/").split("/")[-1]
     if not src.is_file():

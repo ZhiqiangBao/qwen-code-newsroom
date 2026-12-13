@@ -70,13 +70,15 @@ def decode(raw: bytes, ctype: str = "") -> str:
         return raw.decode("gbk", errors="replace")
 
 
-def get_public(url: str, timeout: int = 8) -> tuple[int, bytes, str]:
+def get_public(url: str, timeout: int = 8, *, https_only: bool = False, max_bytes: int = PUBLIC_MAX_BYTES) -> tuple[int, bytes, str]:
     """Fetch bounded public HTTP(S) pages; pin checked DNS addresses on every redirect."""
     _state.request = {}
     current = url
     try:
         for _ in range(6):
             parsed = urlsplit(current)
+            if https_only and (parsed.scheme.lower() != "https" or parsed.port not in (None, 443)):
+                raise ValueError("expected public HTTPS on port 443")
             if (parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname
                     or parsed.username or parsed.password
                     or any(ch.isspace() or ord(ch) < 32 for ch in current)):
@@ -119,11 +121,11 @@ def get_public(url: str, timeout: int = 8) -> tuple[int, bytes, str]:
                 if encoding != "identity":
                     raise ValueError("compressed response not accepted")
                 size = response.getheader("Content-Length")
-                if size and int(size) > PUBLIC_MAX_BYTES:
-                    raise ValueError(f"response exceeds {PUBLIC_MAX_BYTES} bytes")
-                raw = response.read(PUBLIC_MAX_BYTES + 1)
-                if len(raw) > PUBLIC_MAX_BYTES:
-                    raise ValueError(f"response exceeds {PUBLIC_MAX_BYTES} bytes")
+                if size and int(size) > max_bytes:
+                    raise ValueError(f"response exceeds {max_bytes} bytes")
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError(f"response exceeds {max_bytes} bytes")
                 _state.request = {"status": "ok", "http": response.status, "final_url": current}
                 return response.status, raw, response.getheader("Content-Type", "")
             finally:

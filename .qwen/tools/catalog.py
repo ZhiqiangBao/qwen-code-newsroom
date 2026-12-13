@@ -808,6 +808,50 @@ def collect_sources(cfg: dict, cache_dir: Path, start: str, end: str,
     return dedupe(hot), {line: dedupe(rows) for line, rows in feeds.items()}, diagnostics
 
 
+class _NewsBody(HTMLParser):
+    """Extract the news-container article, excluding its sibling tags and comments."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.depth = self.container = self.article = self.hidden = 0
+        self.parts = []
+        self.current = []
+
+    def flush(self):
+        line = " ".join("".join(self.current).split())
+        if line:
+            self.parts.append(line)
+        self.current.clear()
+
+    def handle_starttag(self, tag, attrs):
+        classes = set((dict(attrs).get("class") or "").split())
+        if tag == "div":
+            self.depth += 1
+            if "news-container" in classes:
+                self.container = self.depth
+            elif self.container and not self.article and {"content", "clearfix"} <= classes:
+                self.article = self.depth
+        if tag in {"script", "style", "noscript"}:
+            self.hidden += 1
+        if self.article and tag in {"p", "br", "div", "li"}:
+            self.flush()
+
+    def handle_data(self, data):
+        if self.article and not self.hidden:
+            self.current.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "noscript"}:
+            self.hidden = max(0, self.hidden - 1)
+        if self.article and tag in {"p", "div", "li"}:
+            self.flush()
+        if tag == "div":
+            if self.depth == self.article:
+                self.article = 0
+            if self.depth == self.container:
+                self.container = 0
+            self.depth = max(0, self.depth - 1)
+
+
 class _ArticleText(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -832,10 +876,20 @@ class _ArticleText(HTMLParser):
             self.depth -= 1
 
 
-def _material_text(raw: str) -> str:
-    parser = _ArticleText()
+def article_body(raw: str) -> str:
+    if "<" not in raw:
+        return " ".join(raw.split())
+    if "news-container" in raw and "myanimelist.net/news/" in raw:
+        parser = _NewsBody()
+    else:
+        parser = _ArticleText()
     parser.feed(raw)
-    text = "\n".join(parser.parts) if "<" in raw else " ".join(raw.split())
+    parser.close()
+    return "\n".join(parser.parts)
+
+
+def _material_text(raw: str) -> str:
+    text = article_body(raw)
     bad = ("access denied", "enable javascript", "verify you are human", "captcha", "页面不存在", "访问受限", "请开启javascript", "404 not found")
     if len(text) < 120 or any(term in text.lower() for term in bad):
         return ""

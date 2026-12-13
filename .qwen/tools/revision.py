@@ -371,8 +371,14 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                     and result["quality"].get("body_chars", 0) > 0 and result.get("error")):
                 record_failure(result["error"])
                 return_path.unlink(missing_ok=True)
-            return {"ok": False, "id": sid, "code": result.get("code") or "revision_failed",
-                    "error": result.get("error") or "写稿失败", "attempts": attempts + 1}
+            failure = {"ok": False, "id": sid, "code": result.get("code") or "revision_failed",
+                       "error": result.get("error") or "写稿失败", "attempts": attempts + 1}
+            if result.get("quality"):
+                failure.update(original_chars=old_quality["body_chars"],
+                               revised_chars=result["quality"]["body_chars"],
+                               requested_range=[min_chars, max_chars],
+                               action="原稿已保留。主编可调整版位、核实新增材料或先处理其他稿件。")
+            return failure
         draft_text = result.get("draft")
         if (not isinstance(draft_text, str) or not draft_text.strip()
                 or not copywrite.parse_front(draft_text)[1].strip()):

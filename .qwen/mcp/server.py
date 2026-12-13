@@ -398,7 +398,7 @@ def images(date: str) -> str:
 
 
 @mcp.tool(
-    description="Copy one image file into img/<date>/<name>. Returns path, kb. Use after image_gen. Does not generate.",
+    description="Place a local image or an authorized public HTTPS image URL into img/<date>/. Use the returned path. Check source and usage rights independently.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

@@ -105,7 +105,7 @@ class CopyReturn(unittest.TestCase):
             result = desk.cmd_copy(args)
         self.assertTrue(result['continue'])
         self.assertEqual(result['ready_ids'], ['sample'])
-        self.assertEqual(result['next'], f'copy_lineup(date="{STAMP}", from_materials=true)')
+        self.assertEqual(result['next'], f'copy_lineup(date="{STAMP}", from_materials=true, ids="sample")')
         with patch.object(copywrite, 'write_reserve_copy', return_value={'code': 'replace_story'}), \
              patch.object(lineup_recovery, 'decline_exhausted'), \
              patch.object(lineup_recovery, 'status', return_value=state):
@@ -173,6 +173,30 @@ class CopyReturn(unittest.TestCase):
         self.assertTrue((ticket.parent.parent / 'sample.md').is_file())
         saved = edition._read_evidence_document(self.root, STAMP)
         self.assertEqual(saved['recovery']['withdrawn']['prior']['previous_length_rejection'], reason)
+
+    def test_model_header_needs_a_clear_boundary_before_repair(self):
+        text = '---\nkicker: 科技\nhed: 题目\ndeck: 导语\n\n\n内容。'
+        meta, body = copywrite.parse_front(copywrite._writer_text(text))
+        self.assertEqual((meta['hed'], body), ('题目', '内容。'))
+        for invalid in ('---\nhed: 题目\n不明文字\n\n内容。', '---\nhed: 题目\nhed: 另一个\n\n内容。'):
+            self.assertEqual(copywrite._writer_text(invalid), invalid)
+
+    def test_short_long_form_returns_to_original_in_evidence_groups(self):
+        story = dict(self.story, kind='分析', target_chars=2500)
+        story['sources'] = [dict(id=key, name=key, url='https://example.org/'+key) for key in ('one', 'two')]
+        story['facts'] = [{'text': ch * 90, 'refs': [{'source': 'one' if i % 2 else 'two',
+                           'locator': str(i), 'excerpt': ch * 12}]} for i, ch in enumerate('甲乙丙丁戊己庚辛壬癸子丑')]
+        first = self.response('原稿。\n\n数据。\n\n比较。')
+        answers = [first] + [dict(self.response(ch * 800), via='original') for ch in '甲乙丙']
+        with patch.object(api, 'complete', side_effect=answers) as writer:
+            result = copywrite._draft_story(self.root, story)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['quality']['body_chars'], 2400)
+        self.assertEqual(result['via'], 'original')
+        self.assertEqual(result['writer_receipt']['method'], 'segmented_evidence_revision')
+        self.assertEqual(writer.call_count, 4)
+        for call in writer.call_args_list[1:]:
+            self.assertEqual(call.kwargs['exclude_routes'], {'other'})
 
     def test_disconnect_then_restart_resumes_same_original_and_feedback(self):
         first = '首稿没有达到篇幅。'

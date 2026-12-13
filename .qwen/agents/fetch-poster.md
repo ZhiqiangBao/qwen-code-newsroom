@@ -4,7 +4,7 @@ description: 下载官方海报／剧照到见报图目录，未获取时返回�
 model: qwen3.8-flash
 approvalMode: auto-edit
 tools:
-  - run_shell_command
+  - mcp__desk__place\n  - run_shell_command
   - read_file
   - write_file
 disallowedTools:
@@ -19,7 +19,7 @@ disallowedTools:
 ## 流程
 
 1. 读 `rules/visual.md`、`rules/disk.md`、`.qwen/skills/fetch-poster/SKILL.md`。
-2. 按技能找直链、带 Referer、验真。成 1 张即停。登录／DRM／禁外链 → 放弃。同一链接失败不要换 UA 重试。
+2. 按技能找直链、验真。有官方 HTTPS 图片直链时，优先用 mcp__desk__place(date, src=直链, name=图号) 取回原图，以返回的实际路径为准。若本工位没有该工具，把已核直链、来源页和使用依据交主编调用。成 1 张即停。登录／DRM／禁外链 → 放弃。同一链接失败不要换 UA 重试。
 
 成功：`img/YYYY-MM-DD/….jpg`（正斜杠）＋来源页＋图注「公开资料」。
 失败：`图片线索：未获取`＋原因一行，不要编路径。交主编工位按 `rules/处理策略.md` 换已核图片、按规则使用替代插图或调整选题；其他图位继续。

@@ -100,6 +100,19 @@ def _normalize_model_text(text: str) -> str:
     return fenced.group(1).strip() if fenced else text
 
 
+def _writer_text(text: str) -> str:
+    """Repair only an unambiguous, blank-delimited model header before validation."""
+    text = _normalize_model_text(text)
+    if text.startswith("---\n") and "\n---\n" not in text:
+        head, gap, body = text[4:].partition("\n\n")
+        rows = head.splitlines()
+        if (gap and body.strip() and any(row.startswith("hed:") for row in rows)
+                and all(re.fullmatch(r"(?:kicker|hed|deck|by):[ \t]*.*", row) for row in rows)
+                and len({row.split(":", 1)[0] for row in rows}) == len(rows)):
+            return "---\n" + head + "\n---\n\n" + body.lstrip()
+    return text
+
+
 def parse_front(text: str) -> tuple[dict, str]:
     text = _normalize_model_text(text)
     m = re.match(r"^---\n([\s\S]*?)\n---\n([\s\S]*)$", text)
@@ -430,8 +443,14 @@ def _independent_fact_groups(story: dict) -> list[list[int]]:
     choices = (4, 3) if len(unique) >= 24 and len(components) >= 4 else (3,)
     for count in choices:
         groups = [[] for _ in range(count)]
-        for component in sorted(components.values(), key=len, reverse=True):
-            min(groups, key=len).extend(component)
+        # Keep the editor's evidence order, grouping linked quotations together.
+        blocks = sorted(components.values(), key=min)
+        for i, block in enumerate(blocks):
+            groups[i * count // len(blocks)].extend(block)
+        if any(len(group) < 3 for group in groups):
+            groups = [[] for _ in range(count)]
+            for component in sorted(blocks, key=len, reverse=True):
+                min(groups, key=len).extend(component)
         if all(len(group) >= 3 for group in groups):
             return [sorted(group) for group in groups]
     return []
@@ -442,7 +461,7 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
     """One bounded independent-fact rewrite; never reuse a paragraph to fill space."""
     groups = _independent_fact_groups(story)
     receipt = {"method": "segmented_evidence_revision", "route_key": primary,
-               "fallback_cause": "reassignment_denied", "fact_groups": [[story["facts"][i].get("_original_index", i + 1) for i in group] for group in groups]}
+               "fallback_cause": "short_inner_page", "fact_groups": [[story["facts"][i].get("_original_index", i + 1) for i in group] for group in groups]}
     if not groups:
         return {"ok": False, "id": story["id"], "code": "insufficient_evidence",
                 "error": "互异事实或独立证据不足以支撑有界分段重稿",
@@ -469,11 +488,13 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
         remaining_min = max(0, catalog.INNER_MIN - written)
         weight_left = sum(weights[number - 1:])
         budget = round(remaining_target * weights[number - 1] / weight_left) if weight_left else 0
-        prompt = (f"同一报道的独立部分，选题：{story['title']}。本组篇幅参考约 {budget} 字；"
+        prompt = (f"同一报道第 {number}/{len(groups)} 部分，选题：{story['title']}。本组篇幅参考约 {budget} 字；"
                   f"全篇尚需至少 {remaining_min} 字，剩余总篇幅上限 {max(0, 2800 - written)} 字，"
                   "请为后续事实组保留必要空间。仅围绕本组事实，逐项归属来源，"
                   "解释只使用本组可核事实，不写总起或结语，不猜测其他组内容。"
                   "不要标题、代码围栏或 YAML；资料不足时停写，不要重复或编造，不得从材料缺口推断事实。\n" + "\n".join(facts))
+        if sections:
+            prompt += "\n仅供衔接的前文结尾（不可重述或当作本组证据）：\n" + sections[-1][-220:]
         messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         record = {"group": number, "budget": budget, "attempts": []}
         receipt["segments"].append(record)
@@ -538,12 +559,12 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
     short_ok = (allow_short_analysis and story["kind"] == "分析" and 350 <= quality["body_chars"] <= 2800
                 and quality["body_chars"] < catalog.INNER_MIN and len(paragraphs) >= 3
                 and _body_quality(story, body, 350)["ok"])
-    if (not quality["ok"] and not short_ok) or quality["body_chars"] > 2800:
-        receipt["failure"] = {"reason": "合稿字数不达标", "chars": quality["body_chars"], "han": quality["han"]}
-        return {"ok": False, "id": story["id"], "code": "segmented_length",
-                "error": "分段合稿未达到内页正文下限或超过单版上限", "quality": quality,
-                "action": _advice(story)}, receipt
-    return {"ok": True, "text": body, "route_key": primary, "via": "", "finish_reason": "stop"}, receipt
+    if not quality["ok"] and not short_ok:
+        receipt["failure"] = {"reason": quality["errors"], "chars": quality["body_chars"], "han": quality["han"]}
+    # Return the complete response to the same revision validator as a one-shot rewrite.
+    # It archives rejected text and applies all presentation and size checks.
+    return {"ok": True, "text": body, "route_key": primary, "via": response.get("via", ""),
+            "finish_reason": "stop"}, receipt
 
 
 def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_chars: int = 0,
@@ -593,11 +614,15 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     if recovery or minimum_chars:
         user += ("\n本次是定向返工：先按已核事实的时间顺序和各方材料重构，再用具名来源解释比较与证据边界。"
                  "不要重复事实、编造或用空泛背景凑篇幅；不足以支撑时停止。")
+    if minimum_chars and maximum_chars is None:
+        user += (f"\n此前正文为 {minimum_chars - 1} 字。目标约 {target} 字，正文须至少 {minimum_chars} 字。"
+                 "数字和英文单词各计一字，标点、标题与导语不计。优先补充证据中尚未写清的关键细节。")
     if prior_body is not None or maximum_chars is not None:
         if prior_body is not None and (edition.INTERNAL.search(prior_body) or COT_RE.search(prior_body)):
             return {"ok": False, "id": slug, "error": "旧正文含内部文字，不可作为修订上下文"}
         if maximum_chars is not None:
-            user += f"\n硬性版面范围：正文 {minimum_chars}–{maximum_chars} 字（不含标题、图注及出处）；不得超过上限。"
+            user += (f"\n硬性版面范围：正文 {minimum_chars}–{maximum_chars} 字（不含标题、图注及出处）。"
+                     "每个数字或英文单词计一字，标点不计。请按上述范围组织段落，核对全文后输出。")
         if prior_body is not None:
             user += (f"\n原正文 {count_chars(prior_body)} 字。以下旧正文仅作结构与篇幅参照，"
                      "只能保留现有证据表中可核的事实；证据不支持的内容删除，不把旧稿当新增来源。"
@@ -609,13 +634,26 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
     def complete(msgs):
         return (api.complete(msgs, role=role, exclude_routes=exclude_routes) if exclude_routes
                 else api.complete(msgs, role=role))
+    receipt = {"method": "evidence_view", "excluded_evidence": excluded} if excluded else None
     def return_to_writer(text, issues, primary):
+        nonlocal receipt
         try:
             routes = set(api.eligible_routes(role))
         except (OSError, ValueError, TypeError):
             routes = set()
         if not primary or primary not in routes:
             return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "无法确认原写手线路，退修暂停"}
+        if (kind in {"分析", "深挖"} and target >= catalog.INNER_MIN
+                and not editorial_feedback and prior_body is None and maximum_chars is None
+                and any(issue.startswith("重稿正文 ") for issue in issues)
+                and count_chars(parse_front(_writer_text(text))[1]) < catalog.INNER_MIN
+                and _independent_fact_groups(story)):
+            response, trace = _segmented_revision(story, sys, role, primary, routes, target,
+                                                  allow_short_analysis=allow_short_analysis)
+            receipt = {**(receipt or {}), **trace, "excluded_evidence": excluded}
+            if response.get("code") in {"segmented_duplicate", "segmented_invalid"}:
+                response["revision_failed"] = True
+            return response
         returned = messages + [{"role": "assistant", "content": text},
                     {"role": "user", "content": "请按以下具体意见修订上面的原稿：" + "；".join(issues)
                      + "。保留原稿中有上列证据支持的内容，删除无证据内容；不得编造或凑字。"}]
@@ -636,7 +674,6 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "退修记录不完整或证据已变化，请先核查"}
     result = (return_to_writer(pending["text"], pending["issues"], pending["route_key"])
               if pending else complete(messages))
-    receipt = {"method": "evidence_view", "excluded_evidence": excluded} if excluded else None
     if result.get("code") == "reassignment_denied":
         result = {**result, "code": "writer_service_failure", "error": "原写手线路不可用，退修暂停"}
     if preferred_route and result.get("ok") and result.get("route_key") != preferred_route:
@@ -656,7 +693,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                     "evidence": _evidence_status(story),
                     "action": "核查模型允许的输出与上下文上限，调整写稿预算后再试；" + _advice(story)})
         original_output = result.get("text") or ""
-        text = _normalize_model_text(original_output)
+        text = _writer_text(original_output)
         meta, body = parse_front(text)
         original_body = body
         title_edits = []
@@ -702,7 +739,9 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
         else:
             issues.extend(quality["errors"])
         if minimum_chars and quality["body_chars"] < minimum_chars:
-            issues.append(f"正文至少 {minimum_chars} 字")
+            actual = quality["body_chars"]
+            issues.append(f"正文至少 {minimum_chars} 字，实际 {actual} 字，差 {minimum_chars - actual} 字。"
+                          "请核对未充分交代的具名事实、数字口径和事件经过，证据不足时说明缺口，不得凑字")
         if maximum_chars is not None and quality["body_chars"] > maximum_chars:
             issues.append(f"正文不得超过 {maximum_chars} 字，实际 {quality['body_chars']} 字")
         filler = STYLE_RE.search(public)
@@ -1508,8 +1547,9 @@ def resume_lineup(root: Path, stamp: str, result: dict, packed: dict) -> None:
         return
     result.update(queue)
     if queue["ready_ids"]:
-        result.update({"continue": True, "next": f'copy_lineup(date="{stamp}", from_materials=true)',
-                       "action": "继续整期串行写稿。空缺版位另行补选，已撤稿件不再重试。"})
+        sid = queue["ready_ids"][0]
+        result.update({"continue": True, "next": f'copy_lineup(date="{stamp}", from_materials=true, ids="{sid}")',
+                       "action": "按 next 串行处理下一篇。空缺版位另行补选，已撤稿件不再重试。"})
     elif result.get("recovery", {}).get("open_slots"):
         result["action"] = "可独立写作的稿件已处理，按空缺版位补选或重排。"
     elif quality["ok"]:

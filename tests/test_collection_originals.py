@@ -38,6 +38,29 @@ class CollectionOriginals(unittest.TestCase):
         source_archive.merge(self.root, self.stamp, [{'url': self.legacy, 'line': '科技',
                               'title': '历史摘要', 'excerpt': '保留历史摘要', 'excerpt_origin': 'rss'}])
 
+    def test_div_news_article_uses_visible_body_and_keeps_hashed_original(self):
+        url = 'https://myanimelist.net/news/12345'
+        article = ('<div class="news-container "><a href="' + url + '">Title</a>'
+                   '<div class="content clearfix">A <b>quoted</b> title<br><br>'
+                   + 'Verified facts. ' * 15 + '<script>Hidden</script></div></div>'
+                   + '<p>' + 'Reader comments ' * 22 + '</p>')
+        raw = article.encode()
+        self.assertTrue(catalog._material_text(article).startswith("A quoted title\nVerified facts."))
+        with patch.object(source_archive, '_body', return_value='old sidebar text'):
+            source_archive.save_response(self.root, self.stamp, url, raw, 'text/html', url)
+        def record():
+            return next(row for row in source_archive.read(self.root, self.stamp)['materials'] if row['url'] == url)
+        prior = record()['snapshot']
+        self.assertEqual(source_archive.refresh_news_bodies(self.root, self.stamp), 1)
+        self.assertEqual(source_archive.refresh_news_bodies(self.root, self.stamp), 0)
+        row = record()
+        self.assertTrue(source_archive._valid_snapshot(self.root, row))
+        self.assertEqual((self.root / prior['raw_path']).read_bytes(), raw)
+        self.assertEqual((self.root / prior['body_path']).read_text(encoding='utf8'), 'old sidebar text')
+        self.assertNotIn('Reader comments', row['excerpt'])
+        self.assertNotIn('Hidden', row['excerpt'])
+        self.assertIn('Verified facts', row['excerpt'])
+
     def test_daily_batch_fetches_fulltext_and_feed_excludes_failure(self):
         calls = []
         def get(url, timeout):

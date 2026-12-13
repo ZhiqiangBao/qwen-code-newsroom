@@ -92,12 +92,7 @@ def _body(raw: bytes, content_type: str) -> str:
     text = net.decode(raw, content_type)
     if not catalog._material_text(text):
         raise ValueError("来源未返回足够的文章正文，或返回验证/错误页面")
-    if "<" in text:
-        parser = catalog._ArticleText()
-        parser.feed(text)
-        body = "\n".join(parser.parts)
-    else:
-        body = " ".join(text.split())
+    body = catalog.article_body(text)
     if len(body) > MAX_BODY_CHARS:
         raise ValueError(f"正文超过 {MAX_BODY_CHARS} 字上限，未保存截断原件")
     return body
@@ -120,6 +115,48 @@ def _valid_snapshot(root: Path, row: dict) -> bool:
         return False
     return (hashlib.sha256(raw.read_bytes()).hexdigest() == snapshot.get("sha256")
             and hashlib.sha256(body.read_bytes()).hexdigest() == snapshot.get("body_sha256"))
+
+
+def refresh_news_bodies(root: Path, stamp: str) -> int:
+    """Re-index verified MAL snapshots without replacing original bytes or old text."""
+    root = root.resolve()
+    folder = _folder(root, stamp)
+    with _lock(folder):
+        document = read(root, stamp)
+        changed = 0
+        stored = _stored_bytes(folder)
+        for row in document["materials"]:
+            if not (row.get("url") or "").startswith("https://myanimelist.net/news/"):
+                continue
+            if not _valid_snapshot(root, row):
+                continue
+            snap = row["snapshot"]
+            raw = (root / snap["raw_path"]).read_bytes()
+            if b"news-container" not in raw:
+                continue
+            body = _body(raw, snap["content_type"])
+            data = body.encode("utf-8")
+            checksum = hashlib.sha256(data).hexdigest()
+            if checksum == snap["body_sha256"]:
+                continue
+            path = folder / "原件" / f"{snap['sha256']}.{checksum[:12]}.txt"
+            if not path.resolve().is_relative_to(folder.resolve()):
+                raise ValueError("原件路径超出素材目录")
+            if path.exists():
+                if path.read_bytes() != data:
+                    raise ValueError("提取正文路径冲突")
+            else:
+                stored += len(data)
+                if stored > MAX_TOTAL_BYTES:
+                    raise ValueError("本期存档超过总量限制")
+                _atomic(path, data)
+            snap.update(body_path=path.relative_to(root).as_posix(), body_sha256=checksum,
+                        body_chars=len(body))
+            row.update(excerpt=body[:4000], excerpt_origin="page")
+            changed += 1
+        if changed:
+            _atomic(folder / "资料.json", (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        return changed
 
 
 def available_originals(root: Path, stamp: str) -> dict:

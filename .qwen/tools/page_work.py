@@ -59,16 +59,22 @@ def _budget_advice(root: Path, stamp: str, packed: dict, slots: list[dict], desk
         evidence = edition.load_evidence(root, stamp)
     except (ValueError, OSError):
         evidence = {}
-    leads = []
+    leads, adjustments = [], []
     for line_stories in desks.values():
         for item in line_stories:
-            if item["kind"] not in {"普通", "深挖"} or not 800 <= item["body_chars"] <= 1200:
+            if item["kind"] not in {"普通", "深挖"} or item["id"] in packed["quality"].get("heavy_ids", []):
                 continue
             try:
                 edition.check_headline(evidence[item["id"]])
             except (ValueError, KeyError, TypeError):
                 continue
-            leads.append(item["id"])
+            chars = item["body_chars"]
+            if 800 <= chars <= 1200:
+                leads.append(item["id"])
+            else:
+                delta = max(800, min(chars, 1200)) - chars
+                adjustments.append({"id": item["id"], "body_chars": chars, "delta_to_front_range": delta})
+    adjustments.sort(key=lambda item: abs(item["delta_to_front_range"]))
     heavy = set(packed["quality"].get("heavy_ids") or [])
     usable_heavy = [item["id"] for items in desks.values() for item in items
                     if item["id"] in heavy and item["body_chars"] <= 2800]
@@ -225,14 +231,16 @@ def _budget_advice(root: Path, stamp: str, packed: dict, slots: list[dict], desk
     actions = [blocker["action"] for blocker in blockers]
     actions.extend(f"{item['slot']}：{item['reason']}" for item in assigned if item["role"] == "槽位条件冲突")
     if need_headline:
-        actions.append("仍缺符合证据条件的 800–1200 字头版主稿；核查现有稿或另留一个普通稿空槽。")
+        actions.append("仍缺合适的 800–1200 字头版主稿。headline_options 按篇幅差额排序，正值需补证扩稿，负值可缩稿，由主编选定。")
+    elif len(leads) == 1 and remaining_issue:
+        actions.append(f"{leads[0]} 是当前唯一符合头版主稿要求的成稿，扩稿时注意保留该版位或另选头条。")
     if need_heavy:
         actions.append("仍缺独版重稿；另留一个空槽约 2200–2800 字分析或深挖，须有足量已核材料。")
     if remaining_issue:
         actions.append(f"按建议约稿后全刊仍约缺 {remaining_issue} 字；核查可扩写稿件或调整约稿。")
     if pending:
         actions.append("仍有未通过预审的选稿，其最终字数未知；原线可行性暂不能确定。")
-    return {"status": "预算推算，非签样", "lines": line_info, "ready_headline_ids": leads,
+    return {"status": "预算推算，非签样", "lines": line_info, "ready_headline_ids": leads, "headline_options": adjustments,
             "ready_heavy_ids": usable_heavy, "pending_ids": pending, "slots": assigned,
             "original_line_blockers": blockers, "actions": actions,
             "note": "按现有通过预审的正文估算；须在补稿后重新运行完整分版、核图及终审。"}

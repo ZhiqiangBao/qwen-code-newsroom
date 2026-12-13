@@ -29,6 +29,28 @@ class ImageGate(unittest.TestCase):
         self.path.write_bytes(self.image)
         self.write_layout()
 
+    def test_public_image_import_validates_original_and_keeps_existing_asset(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import desk
+        import net
+        args = SimpleNamespace(date=self.stamp, root=self.root, src='https://example.org/photo', name='official.jpg')
+        with patch.object(net, 'get_public', return_value=(200, self.image, 'image/png')) as fetch:
+            first = desk.cmd_place(args)
+            self.assertTrue(fetch.call_args.kwargs['https_only'])
+            self.assertEqual(desk.cmd_place(args)['sha256'], first['sha256'])
+        path = self.root / first['path']
+        self.assertEqual(path.read_bytes(), self.image)
+        with patch.object(net, 'get_public', return_value=(200, self.make_image('blue'), 'image/png')):
+            with self.assertRaisesRegex(ValueError, '同名'):
+                desk.cmd_place(args)
+        self.assertEqual(path.read_bytes(), self.image)
+        with patch.object(net, 'get_public', return_value=(200, b'bad', 'image/png')):
+            with self.assertRaisesRegex(ValueError, '解码'):
+                desk.cmd_place(args)
+        for url in ['http://example.org/file.jpg', 'https://127.0.0.1/a', 'https://example.org:8080/']:
+            self.assertEqual(net.get_public(url, https_only=True)[0], 0)
+
     def make_image(self, color='red'):
         image = Image.new('RGB', (128, 96), 'white')
         draw = ImageDraw.Draw(image)

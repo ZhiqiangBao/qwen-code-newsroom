@@ -672,8 +672,29 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                 or not isinstance(pending.get("text"), str) or not isinstance(pending.get("issues"), list)
                 or not pending.get("route_key")):
             return {"ok": False, "id": slug, "code": "writer_service_failure", "error": "退修记录不完整或证据已变化，请先核查"}
+    # Editors may change only the requested range after seeing a usable revision.
+    # Revalidate the writer's actual response instead of gambling on another rewrite.
+    reuse_key = ""
+    retained = None
+    if (return_path and prior_body is not None and preferred_route and not editorial_feedback
+            and maximum_chars is not None):
+        reuse_key = edition.story_digest({"story": original_story, "prior": prior_body, "route": preferred_route})
+        if not pending:
+            try:
+                cached = json.loads((return_path.parent / f"{slug}.rejected.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cached = None
+            if isinstance(cached, dict) and cached.get("range_key") == reuse_key:
+                saved_text = cached.get("writer_text")
+                if isinstance(saved_text, str):
+                    saved_chars = count_chars(clean_copy_body(parse_front(saved_text)[1]))
+                    if minimum_chars <= saved_chars <= maximum_chars:
+                        retained = {"ok": True, "text": saved_text, "via": cached.get("via", ""),
+                                    "route_key": preferred_route}
+                        receipt = {**(receipt or {}), "method": "rechecked_revision_range",
+                                   "route_key": preferred_route}
     result = (return_to_writer(pending["text"], pending["issues"], pending["route_key"])
-              if pending else complete(messages))
+              if pending else retained or complete(messages))
     if result.get("code") == "reassignment_denied":
         result = {**result, "code": "writer_service_failure", "error": "原写手线路不可用，退修暂停"}
     if preferred_route and result.get("ok") and result.get("route_key") != preferred_route:
@@ -765,10 +786,13 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             # Preserve rejected copy outside the publication queue when its ticket closes.
             if return_path and body and not COT_RE.search(body) and not edition.INTERNAL.search(body):
                 archive = return_path.parent / f"{slug}.rejected.json"
-                _atomic_text(archive, json.dumps({
-                    "id": slug, "evidence_digest": edition.story_digest(original_story),
-                    "body": body, "quality": quality, "issues": issues,
-                }, ensure_ascii=False))
+                rejected = {"id": slug, "evidence_digest": edition.story_digest(original_story),
+                            "body": body, "quality": quality, "issues": issues}
+                if (reuse_key and quality["ok"] and len(issues) == 1
+                        and issues[0].startswith(("正文至少 ", "正文不得超过 "))
+                        and not COT_RE.search(text) and not edition.INTERNAL.search(text)):
+                    rejected.update(range_key=reuse_key, writer_text=text, via=result.get("via", ""))
+                _atomic_text(archive, json.dumps(rejected, ensure_ascii=False))
             return finish({"ok": False, "id": slug, "error": "；".join(issues), "revision_failed": True,
                     "quality": quality, "route_key": result.get("route_key") or "", "evidence": _evidence_status(story), "action": _advice(story)})
         # Persist one return package before contacting the writer, so an interrupted

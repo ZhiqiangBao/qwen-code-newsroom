@@ -423,4 +423,5 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
         return_path.unlink(missing_ok=True)
         return {"ok": True, "id": sid, "digest": edition.story_digest(story),
                 "body_chars": quality["body_chars"], "layout_stale": True,
+                "reused_revision": (result.get("writer_receipt") or {}).get("method") == "rechecked_revision_range",
                 "action": "重新预算、分版并重新核稿、核图和终审。"}

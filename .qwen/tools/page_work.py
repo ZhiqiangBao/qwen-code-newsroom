@@ -558,16 +558,25 @@ def _revision_projection(root: Path, stamp: str, packed: dict, evidence: dict,
             page_other = sum(sizes.get(item["id"], item["chars"]) for item in stories if item["id"] in ids and item["id"] != sid)
             lower, ceiling = max(350, 2200 - page_other), min(2800, 2800 - page_other)
         if value > original:
-            minimum, maximum = value, min(upper, ceiling, value + 50)
+            minimum, maximum = value, min(upper, ceiling)
         else:
-            minimum, maximum = max(lower, value - min(50, remaining_slack)), value
+            minimum, maximum = max(lower, value - remaining_slack), value
             remaining_slack -= value - minimum
         if sum(changed in [page.get("lead"), *page.get("articles", []), *page.get("shorts", [])]
                for changed in sizes) > 1:
             minimum = maximum = value
-        revisions.append({"id": stories[i]["id"], "current_chars": original, "projected_chars": value,
-                          "min_chars": minimum, "max_chars": maximum,
-                          "evidence_digest": edition.story_digest(evidence[stories[i]["id"]])})
+        change = {"id": sid, "current_chars": original, "projected_chars": value,
+                  "min_chars": minimum, "max_chars": maximum,
+                  "evidence_digest": edition.story_digest(evidence[sid])}
+        if value > original and page["id"] != "a1" and not any(other in sizes for other in ids if other != sid):
+            # One page deficit can be met by a different story or shared among several.
+            # These are alternatives to the projection, never simultaneous minima.
+            change["page"] = page["id"]
+            change["page_extra_range"] = [minimum - original, ceiling - original]
+            change["alternative_ids"] = [item["id"] for item in stories if item["id"] in ids
+                                         and item["id"] != sid and item["kind"] != "快讯" and not item["heavy"]]
+            change["advice"] = "可由同版其他稿件补足，也可分摊增量。核实新增事实后逐篇修订，每次重算版位。"
+        revisions.append(change)
     return {"status": "数值投影，非成稿或签样", "revisions": revisions, "revision_count": len(revisions),
             "total_change_chars": cost, "projected_total_chars": projected["quality"]["body_chars"],
             "pages": checked["pages"], "note": "区间需以可核实证据支持；正式修订落稿后必须重新 pack、复排和终审。"}

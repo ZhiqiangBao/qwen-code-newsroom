@@ -198,6 +198,23 @@ class CopyReturn(unittest.TestCase):
         for call in writer.call_args_list[1:]:
             self.assertEqual(call.kwargs['exclude_routes'], {'other'})
 
+    def test_adjusting_only_the_requested_range_rechecks_the_retained_revision(self):
+        def request(minimum, prior='旧稿', feedback=''):
+            return copywrite._draft_story(self.root, self.story, minimum_chars=minimum, maximum_chars=900,
+                                          preferred_route='original', prior_body=prior, editorial_feedback=feedback,
+                                          return_path=self.root / f'{minimum}.return.json')
+        draft = '已核事实。' * 140
+        with patch.object(api, 'complete', return_value=dict(self.response(draft), via='original')) as writer:
+            self.assertFalse(request(600)['ok'])
+            self.assertEqual(writer.call_count, 2)
+            result = request(550)
+            self.assertTrue(result['ok'])
+            self.assertEqual(result['writer_receipt']['method'], 'rechecked_revision_range')
+            self.assertEqual(writer.call_count, 2)
+            self.assertTrue(request(550, prior='已更新的底稿')['ok'])
+            self.assertTrue(request(550, feedback='新核稿意见')['ok'])
+            self.assertEqual(writer.call_count, 4)
+
     def test_disconnect_then_restart_resumes_same_original_and_feedback(self):
         first = '首稿没有达到篇幅。'
         with patch.object(api, 'complete', side_effect=[self.response(first),

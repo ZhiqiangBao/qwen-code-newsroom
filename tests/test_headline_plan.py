@@ -49,6 +49,20 @@ class HeadlinePlanTests(unittest.TestCase):
             data['date'] = stamp
         path.write_text(json.dumps(data), encoding='utf-8')
 
+    def test_revision_uses_full_page_slack_and_offers_other_stories(self):
+        self.rows[-1]['body_chars'] = 1100
+        self.add('f2', '动漫', 910)
+        result = self.plan()
+        self.assertFalse(result['ok'])
+        change, = result['revision_plan']['revisions']
+        self.assertEqual(change['page_extra_range'], [190, 790])
+        self.assertEqual(change['max_chars'] - change['min_chars'], 600)
+        self.assertEqual({change['id'], *change['alternative_ids']}, {'f1', 'f2'})
+        for row in self.rows:
+            if row['id'] in ('f1', 'f2'):
+                row['body_chars'] += 95
+        self.assertTrue(self.plan()['ok'])
+
     def test_companion_wins_when_both_front_choices_are_possible(self):
         result = self.plan()
         self.assertTrue(result['ok'], result)

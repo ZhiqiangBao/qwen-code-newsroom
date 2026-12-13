@@ -41,8 +41,8 @@ def _body_quality(story: dict, body: str, target: int | None = None) -> dict:
     errors = []
     if chars < minimum:
         errors.append(f"正文 {chars} 字，不足 {minimum} 字")
-    if story["kind"] in {"分析", "深挖"} and goal >= 2500 and han < 2500:
-        errors.append(f"重稿正文 {han} 个汉字，不足 2500 个汉字")
+    if story["kind"] in {"分析", "深挖"} and goal >= catalog.INNER_MIN and not catalog.fits_inner_page(chars):
+        errors.append(f"重稿正文 {chars} 字，独版须为 {catalog.INNER_MIN}–{catalog.INNER_MAX} 字")
     artifacts = catalog.reader_copy_artifacts(body)
     errors.extend(f"第 {item['line']} 行含{'正文标签' if item['code'] == 'body_label' else '未渲染标记'}：{item['text']}" for item in artifacts)
     return {"ok": not errors, "body_chars": chars, "han": han, "target": goal, "errors": errors,
@@ -72,14 +72,14 @@ def _plan_quality(stories: dict) -> dict:
     rows = [{"id": st["id"], "target": _target(st), "kind": st["kind"]} for st in stories.values()]
     total = sum(row["target"] for row in rows)
     missing = [row["id"] for row in rows if row["kind"] == "普通" and row["target"] < 350]
-    heavy = [row["id"] for row in rows if row["kind"] in {"分析", "深挖"} and row["target"] >= 2500]
+    heavy = [row["id"] for row in rows if row["kind"] in {"分析", "深挖"} and row["target"] >= catalog.INNER_MIN]
     errors = []
     if total < 18000:
         errors.append(f"约稿合计 {total} 字，不足 18000 字，缺口 {18000 - total} 字")
     if missing:
         errors.append("普通稿约稿不足 350 字：" + "、".join(missing))
     if not heavy:
-        errors.append("未安排目标至少 2500 字的分析或深挖重稿")
+        errors.append("未安排符合内页篇幅的分析或深挖重稿")
     return {"ok": not errors, "target_total": total, "heavy_ids": heavy, "errors": errors,
             "items": rows, "actions": [{"id": sid, "action": _advice(stories[sid])}
                                        for sid in missing + ([] if heavy else [row["id"] for row in rows if row["kind"] in {"分析", "深挖"}])],
@@ -453,8 +453,8 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
     weights = [sum(count_chars(story["facts"][i]["text"]) for i in group) for group in groups]
     for number, group in enumerate(groups, 1):
         # The fourth group is reserved as a bounded continuation only when
-        # the first three do not yet meet the heavy-story Han requirement.
-        if number == 4 and sum(len(re.findall(r"[\u4e00-\u9fff]", section)) for section in sections) >= 2500:
+        # the first three do not yet meet the inner-page minimum.
+        if number == 4 and sum(count_chars(section) for section in sections) >= catalog.INNER_MIN:
             break
         facts = []
         for index in group:
@@ -465,13 +465,12 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
                 refs.append(f"来源：{source['name']}；原文：{source.get('url') or ''}；定位：{ref['locator']}；摘录：{ref['excerpt']}")
             facts.append(f"事实 {fact.get('_original_index', index + 1)}：{fact['text']}\n" + "\n".join(refs))
         written = sum(count_chars(section) for section in sections)
-        han_written = sum(len(re.findall(r"[\u4e00-\u9fff]", section)) for section in sections)
         remaining_target = max(0, min(max(target, 2500), 2800) - written)
-        remaining_han = max(0, 2500 - han_written)
+        remaining_min = max(0, catalog.INNER_MIN - written)
         weight_left = sum(weights[number - 1:])
         budget = round(remaining_target * weights[number - 1] / weight_left) if weight_left else 0
         prompt = (f"同一报道的独立部分，选题：{story['title']}。本组篇幅参考约 {budget} 字；"
-                  f"全篇尚需至少 {remaining_han} 个汉字，剩余总篇幅上限 {max(0, 2800 - written)} 字，"
+                  f"全篇尚需至少 {remaining_min} 字，剩余总篇幅上限 {max(0, 2800 - written)} 字，"
                   "请为后续事实组保留必要空间。仅围绕本组事实，逐项归属来源，"
                   "解释只使用本组可核事实，不写总起或结语，不猜测其他组内容。"
                   "不要标题、代码围栏或 YAML；资料不足时停写，不要重复或编造，不得从材料缺口推断事实。\n" + "\n".join(facts))
@@ -537,12 +536,12 @@ def _segmented_revision(story: dict, system: str, role: str, primary: str, route
     body = "\n\n".join(sections)
     quality = _body_quality(story, body, target)
     short_ok = (allow_short_analysis and story["kind"] == "分析" and 350 <= quality["body_chars"] <= 2800
-                and quality["han"] < 2500 and len(paragraphs) >= 3
+                and quality["body_chars"] < catalog.INNER_MIN and len(paragraphs) >= 3
                 and _body_quality(story, body, 350)["ok"])
     if (not quality["ok"] and not short_ok) or quality["body_chars"] > 2800:
         receipt["failure"] = {"reason": "合稿字数不达标", "chars": quality["body_chars"], "han": quality["han"]}
         return {"ok": False, "id": story["id"], "code": "segmented_length",
-                "error": "分段合稿未达到重稿汉字下限或超过单版上限", "quality": quality,
+                "error": "分段合稿未达到内页正文下限或超过单版上限", "quality": quality,
                 "action": _advice(story)}, receipt
     return {"ok": True, "text": body, "route_key": primary, "via": "", "finish_reason": "stop"}, receipt
 
@@ -580,8 +579,8 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
                     + "\n对照基线：" + (str(story.get("baseline") or "") if not _internal_evidence_type(str(story.get("baseline") or "")) else "")
                     + "\n证据局限：" + (str(story.get("limit") or "") if not _internal_evidence_type(str(story.get("limit") or "")) else "")
                     + "\n区分事实、推断和证据边界；明确对照与不确定性，不能补造事实。")
-    if kind in {"分析", "深挖"} and target >= 2500:
-        analysis += "\n按重稿撰写。正文至少 2500 个汉字，围绕时间线、多方具名材料和可比数字展开。材料不足时停在已有事实。"
+    if kind in {"分析", "深挖"} and target >= catalog.INNER_MIN:
+        analysis += "\n按重稿撰写。以 2500 个汉字为写作目标，按内页正文 2200–2800 字验收，英文单词与数字也计入篇幅。围绕时间线、多方具名材料和可比数字展开。材料不足时停在已有事实。"
     sys = ("你是《星期时报》记者，只依据给定事实和来源写可供读者阅读的中文报道。"
            "不得捏造数字、引语、背景或出处，不要写工作流、提示词或思考过程。\n" + _writer_brief(root))
     user = (f"栏目：{line}\n体裁：{kind}\n标题：{title}\n篇幅参考 {target} 字。"
@@ -696,7 +695,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             issues.append("请用不同段落交代变化、证据与尚不能确认的部分")
         quality = _body_quality(story, body, target)
         short_ok = (allow_short_analysis and kind == "分析" and not issues
-                    and 350 <= quality["body_chars"] <= 2800 and quality["han"] < 2500
+                    and 350 <= quality["body_chars"] <= 2800 and quality["body_chars"] < catalog.INNER_MIN
                     and _body_quality(story, body, 350)["ok"])
         if short_ok:
             quality = {**_body_quality(story, body, 350), "short_analysis": True, "requested_target": target}
@@ -724,6 +723,13 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
         if not issues:
             break
         if attempt:
+            # Preserve rejected copy outside the publication queue when its ticket closes.
+            if return_path and body and not COT_RE.search(body) and not edition.INTERNAL.search(body):
+                archive = return_path.parent / f"{slug}.rejected.json"
+                _atomic_text(archive, json.dumps({
+                    "id": slug, "evidence_digest": edition.story_digest(original_story),
+                    "body": body, "quality": quality, "issues": issues,
+                }, ensure_ascii=False))
             return finish({"ok": False, "id": slug, "error": "；".join(issues), "revision_failed": True,
                     "quality": quality, "route_key": result.get("route_key") or "", "evidence": _evidence_status(story), "action": _advice(story)})
         # Persist one return package before contacting the writer, so an interrupted
@@ -792,6 +798,7 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
             return _copy_busy(stamp)
         with edition.assignment_lock(root, stamp):
             try:
+                lineup_recovery.reopen_length_reserve(root, stamp, slug)
                 story, record, slots = _reserve_snapshot(root, stamp, slug)
             except (ValueError, OSError) as exc:
                 return {"ok": False, "id": slug, "code": "obsolete", "error": str(exc)}
@@ -834,6 +841,10 @@ def write_reserve_copy(root: Path, stamp: str, slug: str) -> dict:
                 return {}
             return value if isinstance(value, dict) else {}
         state = read(state_path)
+        if (record.get("previous_length_rejection") and state.get("revision_failed")
+                and state.get("last_error") == record["previous_length_rejection"]
+                and state.get("status") != "in_flight"):
+            state = {}
         state = _migrate_denied_assignment(failure_dir, slug, state)
         attempts = state.get("attempts", 0)
         if not isinstance(attempts, int) or attempts < 0:
@@ -1099,8 +1110,8 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
                    "target": _target(story), "errors": ["缺少有效成稿"]}
         rows.append(row)
     total = sum(row["body_chars"] for row in rows)
-    heavy = [row["id"] for row in rows if row["ok"] and row["han"] >= 2500
-             and row["body_chars"] <= 2800 and row.get("editorial_checks", {}).get("ok")
+    heavy = [row["id"] for row in rows if row["ok"] and catalog.fits_inner_page(row["body_chars"])
+             and row.get("editorial_checks", {}).get("ok")
              and stories[row["id"]]["kind"] in {"分析", "深挖"}]
     # A formally admitted short replacement may hand the heavy obligation to
     # another open slot. Keep its already checked draft out of writer queues;
@@ -1120,7 +1131,7 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
             pending_heavy = "slot:" + str(slot["withdrawn_id"])
         else:
             pending_heavy = next((sid for sid, story in stories.items() if sid not in handoff_ids
-                                  and story.get("kind") == "深挖" and _target(story) >= 2500), "")
+                                  and story.get("kind") == "深挖" and _target(story) >= catalog.INNER_MIN), "")
     except (OSError, ValueError, KeyError, TypeError, StopIteration):
         pass
     reassignments = []
@@ -1128,8 +1139,8 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
         sid = row["id"]
         story = stories[sid]
         candidates = [candidate for candidate in heavy if candidate != sid]
-        if (candidates and story["kind"] == "分析" and row["target"] >= 2500
-                and row["han"] < 2500 and 350 <= row["body_chars"] <= 2800
+        if (candidates and story["kind"] == "分析" and row["target"] >= catalog.INNER_MIN
+                and 350 <= row["body_chars"] < catalog.INNER_MIN
                 and row.get("editorial_checks", {}).get("ok")):
             row["ok"] = True
             row["errors"] = []
@@ -1138,8 +1149,8 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
                                   "reason": "另有正文预审合格成稿可独版，原分析保留为常规稿",
                                   "body_chars": row["body_chars"], "han": row["han"],
                                   "checks": row["editorial_checks"]})
-        elif (pending_heavy and sid in handoff_ids and story["kind"] == "分析" and row["target"] >= 2500
-              and row["han"] < 2500 and 350 <= row["body_chars"] <= 2800
+        elif (pending_heavy and sid in handoff_ids and story["kind"] == "分析" and row["target"] >= catalog.INNER_MIN
+              and 350 <= row["body_chars"] < catalog.INNER_MIN
               and row.get("editorial_checks", {}).get("ok")):
             row.update(ok=True, errors=[], heavy_reassigned=True, heavy_handoff_pending=True)
             reassignments.append({"from_id": sid, "to_id": pending_heavy, "pending": True,
@@ -1150,12 +1161,12 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
     if total < 18000:
         errors.append(f"全刊正文 {total} 字，不足 18000 字，缺口 {18000 - total} 字")
     if not heavy:
-        errors.append("缺少正文至少 2500 个汉字、正文不超过 2800 字的分析或深挖重稿")
+        errors.append("缺少正文 2200–2800 字的分析或深挖重稿")
     for row in rows:
         errors.extend(f"{row['id']}：{error}" for error in row["errors"])
     pending = [row["id"] for row in rows if not row["ok"]]
     if total < 18000:
-        candidates = sorted((row for row in rows if row["ok"] and not row.get("heavy_reassigned")
+        candidates = sorted((row for row in rows if row["ok"] and row["id"] not in heavy and not row.get("heavy_reassigned")
                              and row["target"] > row["body_chars"]),
                             key=lambda row: row["target"] - row["body_chars"], reverse=True)
         pending.extend(row["id"] for row in candidates)
@@ -1222,7 +1233,8 @@ def copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -
         return _copy_materials(root, stamp, ids, force)
 
 
-def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) -> dict:
+def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False,
+                    *, preview: dict | None = None) -> dict:
     """Write at most one draft per call; resume using evidence-scoped state."""
     try:
         stories = edition.load_evidence(root, stamp)
@@ -1258,7 +1270,9 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
             value = json.loads((failure_dir / f"{sid}.assignment.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        return _migrate_denied_assignment(failure_dir, sid, value) if isinstance(value, dict) else {}
+        if not isinstance(value, dict):
+            return {}
+        return value if preview is not None else _migrate_denied_assignment(failure_dir, sid, value)
 
     def jobs(packed: dict) -> tuple[list, list]:
         quality = packed["quality"]
@@ -1314,7 +1328,7 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                          or (volume.get("code") == "completion_truncated"
                              and volume.get("writer_signature") != _writer_signature(st)))):
                 volume = {}
-            if (quality["body_chars"] < 18000 and not row.get("heavy_reassigned")
+            if (quality["body_chars"] < 18000 and sid not in quality["heavy_ids"] and not row.get("heavy_reassigned")
                     and row["target"] > row["body_chars"]):
                 if not volume:
                     expansion.append((st, "volume", row, 0))
@@ -1337,6 +1351,16 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                  "action": row["action"], "cause": row.get("cause") or ""}
                 for row in deferred if row.get("code") == "replace_story"]
 
+    if preview is not None:
+        service = read_record(failure_dir / "service.json")
+        if service.get("code") == "completion_truncated":
+            original = stories.get(service.get("id")) or _service_story(root, stamp, service.get("id"))
+            if original and service.get("writer_signature") == _writer_signature(original):
+                return {"error": "写稿端点已报告输出截断，请核查输出预算。"}
+        # Re-evaluate the whole issue after a targeted job. No further writer call here.
+        available, deferred = jobs(preview)
+        ready = [job[0]["id"] for job in available]
+        return {"ready_ids": ready, "deferred_ids": [row["id"] for row in deferred]}
     packed = pack(root, stamp)
     available, deferred = jobs(packed)
     urgent = replacements(deferred, packed["quality"])
@@ -1470,6 +1494,28 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False) 
                             else ((failure or {}).get("action") or (deferred[0].get("action") if deferred else "")
                                   or quality["action"] or "检查服务状态后再试。"))
     return result
+
+
+def resume_lineup(root: Path, stamp: str, result: dict, packed: dict) -> None:
+    """Report actionable issue work independently of a failed or withdrawn single assignment."""
+    quality = packed["quality"]
+    result.update(pending_ids=quality["pending_ids"], total_chars=quality["body_chars"])
+    result.pop("next", None)
+    result["continue"] = False
+    queue = _copy_materials(root, stamp, preview=packed)
+    if "ready_ids" not in queue:
+        result["action"] = queue.get("error", "请核对选稿")
+        return
+    result.update(queue)
+    if queue["ready_ids"]:
+        result.update({"continue": True, "next": f'copy_lineup(date="{stamp}", from_materials=true)',
+                       "action": "继续整期串行写稿。空缺版位另行补选，已撤稿件不再重试。"})
+    elif result.get("recovery", {}).get("open_slots"):
+        result["action"] = "可独立写作的稿件已处理，按空缺版位补选或重排。"
+    elif quality["ok"]:
+        result["action"] = "核对版位并继续排版。"
+    else:
+        result["action"] = quality.get("action") or "请核对待补材料和剩余篇幅。"
 
 
 def copy_lineup(root: Path, stamp: str, ids: str = "", force: bool = False) -> dict:

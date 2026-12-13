@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from functools import lru_cache
 
+import catalog
 import edition
 import json
 import time
@@ -154,7 +155,7 @@ def _budget_advice(root: Path, stamp: str, packed: dict, slots: list[dict], desk
                 need_headline = False
         elif heavy_slot:
             kind = "分析独版重稿" if slot.get("kind") == "分析" else "深挖独版重稿"
-            low, high, target = 2500, 2800, 2600
+            low, high, target = catalog.INNER_MIN, catalog.INNER_MAX, 2500
             if line:
                 need_heavy = False
         elif slot.get("kind") == "快讯":
@@ -170,7 +171,7 @@ def _budget_advice(root: Path, stamp: str, packed: dict, slots: list[dict], desk
                          "priority_line": line, "role": kind, "minimum": low, "maximum": high,
                          "suggested_chars": target, "eligible_reserves": candidates,
                          "reason": ("头版主稿须经一手或两条独立来源核验；出头版后该线正文减少。" if headline else
-                                    "重稿须至少 2500 汉字、独占内版；不得用不足的事实凑字。" if heavy_slot else
+                                    "重稿正文须为 2200–2800 字、独占内版；不得用不足的事实凑字。" if heavy_slot else
                                     f"该线当前未组合正文约 {simulated[line]['unallocated_chars']} 字，距 2200 字约 {gap} 字。" if line else
                                     "尚无符合该槽条件的已登记备选；先核实原件并登记，不能假定某条线已有材料。")})
         if not candidates:
@@ -226,7 +227,7 @@ def _budget_advice(root: Path, stamp: str, packed: dict, slots: list[dict], desk
     if need_headline:
         actions.append("仍缺符合证据条件的 800–1200 字头版主稿；核查现有稿或另留一个普通稿空槽。")
     if need_heavy:
-        actions.append("仍缺独版重稿；另留一个空槽约 2500–2800 字分析或深挖，须有足量已核材料。")
+        actions.append("仍缺独版重稿；另留一个空槽约 2200–2800 字分析或深挖，须有足量已核材料。")
     if remaining_issue:
         actions.append(f"按建议约稿后全刊仍约缺 {remaining_issue} 字；核查可扩写稿件或调整约稿。")
     if pending:

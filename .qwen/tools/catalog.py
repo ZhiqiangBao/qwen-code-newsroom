@@ -28,6 +28,15 @@ FLASH_RE = re.compile(r"(?m)^##\s*快讯")
 KIND_CHARS = {"快讯": 220, "普通": 550, "深挖": 1400, "评论": 900, "数据": 400}
 
 
+INNER_MIN = 2200
+INNER_MAX = 2800
+
+
+def fits_inner_page(chars: int) -> bool:
+    """Use the same body count for long-form copy and its printed two-column page."""
+    return INNER_MIN <= chars <= INNER_MAX
+
+
 def count_chars(text: str) -> int:
     text = re.sub(r"^---[\s\S]*?---\s*", "", text or "")
     han = len(re.findall(r"[\u4e00-\u9fff]", text))

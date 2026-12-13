@@ -1629,7 +1629,7 @@ def candidate(args, journal: Journal, stamp: str, attempt: int, deadline: float,
                       "优先用已核且成稿的同刊备选；同线缺稿时从其他适合的采访线查可承担该职能的题。"
                       "用 mcp__desk__feed(date=刊期,url=原件链接)打开并留存原件，核实窗口、出处、定位及摘录。"
                       "调用 mcp__desk__select(date,evidence)，evidence 是 {operation:'reserve',story:完整单篇证据} 的 JSON；"
-                      "重稿证据充足时规划 target_chars 为 2500–2800；如需成稿，正式写稿服务接手，可用 "
+                      "重稿按内页 2200–2800 字规划 target_chars，目标约 2500 个汉字；如需成稿，正式写稿服务接手，可用 "
                       "{operation:'write_reserve',id:已登记编号} 接续。有既存合格成稿时可附 draft。"
                       "若 budget_advice.original_line_blockers 非空，按其采访线、稿件 ID 和实际缺口评估现有证据；"
                       "证据充分且可补足时，对该 ID 调用 select 的 revise_story，传当前 evidence_digest 和保持原 ID/标题/日期/采访线的完整 story，"

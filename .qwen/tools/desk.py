@@ -840,17 +840,18 @@ def cmd_copy(args) -> dict:
             result["substitutions"] = changes
         lineup_changed = bool(changes or result["recovery"].get("changed"))
         if lineup_changed:
-            result["quality"] = copywrite.pack(root, stamp)["quality"]
+            packed = copywrite.pack(root, stamp)
+            result["quality"] = packed["quality"]
             result["plan"] = copywrite._plan_quality(edition.load_evidence(root, stamp))
-            result["pending_ids"] = result["quality"]["pending_ids"]
-            result["total_chars"] = result["quality"]["body_chars"]
-        if result["recovery"].get("open_slots"):
+            result["ok"] = result["quality"]["ok"] and not result["recovery"].get("open_slots")
+            copywrite.resume_lineup(root, stamp, result, packed)
+        elif result["recovery"].get("open_slots"):
             result["ok"] = False
-            result["action"] = "原约稿已撤。继续其他稿件，备稿工位按开放版位另交已核选题。"
-        elif lineup_changed:
-            result["ok"] = result["quality"]["ok"]
-            result["continue"] = not result["ok"]
-            result["action"] = "按新阵容核对稿件并重新分版。"
+            if (getattr(args, "ids", "") and result.get("quality") and not result.get("code")
+                    and not result.get("failures")):
+                copywrite.resume_lineup(root, stamp, result, {"quality": result["quality"]})
+            elif result.get("continue"):
+                result["action"] = "继续整期串行写稿，空缺版位另行补选。"
         return result
     missing = [n for n in ("id", "title", "line", "source") if not getattr(args, n, None)]
     if missing:
@@ -913,6 +914,8 @@ def cmd_pack(args) -> dict:
     root, stamp = Path(args.root), _stamp(args.date)
     result = copywrite.pack(root, stamp)
     result["recovery"] = lineup_recovery.status(root, stamp)
+    if not result["quality"]["ok"] or result["recovery"].get("open_slots"):
+        copywrite.resume_lineup(root, stamp, result, result)
     if result["recovery"].get("open_slots"):
         result["page_work"] = page_work.save(root, stamp, result, result["recovery"])
     if result["quality"]["ok"]:
@@ -1046,7 +1049,10 @@ def _write_reserve(root, stamp, sid) -> dict:
             break
     if written.get("code") == "replace_story":
         lineup_recovery.decline_exhausted(root, stamp, sid)
-    return {**written, "recovery": lineup_recovery.status(root, stamp)}
+    result = {**written, "recovery": lineup_recovery.status(root, stamp)}
+    if written.get("code") == "replace_story":
+        copywrite.resume_lineup(root, stamp, result, copywrite.pack(root, stamp))
+    return result
 
 
 def cmd_prepare(args) -> dict:

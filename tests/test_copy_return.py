@@ -63,7 +63,116 @@ class CopyReturn(unittest.TestCase):
         self.assertEqual(result['code'], 'replace_story')
         self.assertTrue(result['revision_failed'])
         self.assertEqual(result['quality']['body_chars'], copywrite.count_chars(revised))
+        archived = self.root / 'desk' / '稿件' / STAMP / '.copy-failures' / 'sample.rejected.json'
+        self.assertEqual(json.loads(archived.read_text(encoding='utf8'))['body'], revised)
+        self.assertFalse((archived.parent.parent / 'sample.md').exists())
         self.assert_original_return(writer.call_args_list[1], first)
+
+    def test_long_copy_uses_inner_page_count_including_words_and_numbers(self):
+        import lineup_recovery
+        story = dict(self.story, kind='分析', target_chars=2700)
+        body = '甲' * 900 + '\n\n' + '乙' * 900 + '\n\n' + '丙' * 411 + ' AI 42' * 151
+        with patch.object(api, 'complete', return_value=self.response(body)) as writer:
+            result = copywrite._draft_story(self.root, story)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(writer.call_count, 1)
+        quality = lineup_recovery._draft_check(story, result['draft'])
+        self.assertEqual((quality['han'], quality['body_chars']), (2211, 2513))
+        slot = {'kind': '分析', 'requires_heavy': True, 'requires_draft': True}
+        self.assertTrue(lineup_recovery._eligible(slot, {'story': story, 'draft': result['draft'],
+                                                        'draft_quality': quality}))
+        path = self.root / 'sample.md'
+        path.write_text(result['draft'], encoding='utf8')
+        packed = copywrite._edition_quality(self.root, {'sample': story}, [{'id': 'sample', 'path': path.name}])
+        self.assertEqual(packed['heavy_ids'], ['sample'])
+        self.assertNotIn('sample', packed['pending_ids'])
+        for size, ok in [(2199, False), (2200, True), (2800, True), (2801, False)]:
+            self.assertEqual(copywrite._body_quality(story, '文' * size)['ok'], ok, size)
+
+    def test_targeted_withdrawal_resumes_issue_without_retrying_rejected_id(self):
+        import desk
+        import lineup_recovery
+        from types import SimpleNamespace
+        args = SimpleNamespace(root=self.root, date=STAMP, lineup=True, ids='withdrawn')
+        packed = copywrite.pack(self.root, STAMP)
+        failed = {'ok': False, 'continue': False, 'replacement_requests': [
+            {'id': 'withdrawn', 'reason': '修回仍不合格'}]}
+        state = {'open_slots': [{'kind': '分析'}], 'changed': False}
+        with patch.object(copywrite, 'copy_materials', return_value=failed), \
+             patch.object(lineup_recovery, 'withdraw', return_value={}), \
+             patch.object(lineup_recovery, 'status', return_value=state), \
+             patch.object(lineup_recovery, 'reconcile', return_value=state):
+            result = desk.cmd_copy(args)
+        self.assertTrue(result['continue'])
+        self.assertEqual(result['ready_ids'], ['sample'])
+        self.assertEqual(result['next'], f'copy_lineup(date="{STAMP}", from_materials=true)')
+        with patch.object(copywrite, 'write_reserve_copy', return_value={'code': 'replace_story'}), \
+             patch.object(lineup_recovery, 'decline_exhausted'), \
+             patch.object(lineup_recovery, 'status', return_value=state):
+            reserve = desk._write_reserve(self.root, STAMP, 'withdrawn')
+        self.assertEqual(reserve['next'], result['next'])
+        with patch.object(api, 'complete', return_value=self.response('完成这条新闻。' * 90)):
+            completed = copywrite.copy_materials(self.root, STAMP)
+        self.assertEqual(completed['items'][0]['id'], 'sample')
+        self.assertTrue(completed['items'][0]['ok'])
+        copywrite.resume_lineup(self.root, STAMP, result, copywrite.pack(self.root, STAMP))
+        self.assertFalse(result['continue'])
+        self.assertNotIn('next', result)
+
+    def test_mixed_text_full_issue_passes_only_with_dedicated_two_column_page(self):
+        import issue_quality
+        pages, stories = [], {}
+        ids = ['a1', 'b1', 'b2', 'c1', 'c2', 'd1', 'd2', 'f1']
+        nav = '<nav class="nav">' + ''.join(f'<a href="#{pid}">{pid}</a>' for pid in ids) + '</nav>'
+        for pid in ids:
+            stories[pid] = {'kind': '分析' if pid == 'b1' else '普通',
+                            'line': issue_quality.PAGE_LINES.get(pid[0], '科技')}
+            text = '文' * (1000 if pid == 'a1' else 2450)
+            if pid == 'b1':
+                text = '稿' * 2211 + ' AI 42' * 151
+            fig = (f'<figure data-figure-id="fig-{pid}" data-image-kind="generated-illustration" '
+                   'data-image-origin="测试"><img src="photo.jpg" alt="图"><figcaption>'
+                   '人工智能生成／本报制图</figcaption></figure>') if pid in ('c1', 'd1') else ''
+            pages.append(f'<section class="page" id="{pid}"><header class="folio"></header>'
+                         f'<div class="flow n2"><article data-story-id="{pid}">'
+                         f'<p class="lede">{text}</p>{fig}</article></div></section>')
+        html = nav + ''.join(pages)
+        result = issue_quality.check_issue(html, stories)
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['heavy'][0]['body_chars'], 2513)
+        self.assertFalse(issue_quality.check_issue(html.replace('flow n2', 'flow n3', 2), stories)['heavy'])
+
+    def test_editor_can_reassign_only_a_legacy_length_rejection(self):
+        import desk
+        import lineup_recovery
+        import source_archive
+        story = dict(self.story, kind='分析', target_chars=2700, event_date='2026-11-27',
+                     risk='normal', question='问题', baseline='基准', limit='边界')
+        story['sources'] = [dict(id=k, origin=k, name=k, kind='primary', published_at='2026-11-27',
+                                 url=f'https://example.org/{k}') for k in ('one', 'two')]
+        story['facts'] = [dict(text=k, refs=[dict(source=k, locator='正文', excerpt=k)]) for k in ('one', 'two')]
+        reason = '重稿正文 2211 个汉字，不足 2500 个汉字'
+        old = {'story': story, 'reason': reason}
+        self.assertFalse(lineup_recovery.legacy_length_only(dict(old, reason=reason + '；缺少来源')))
+        state = {'withdrawn': {'prior': {'story': {'id': 'prior', 'kind': '分析'}}},
+                 'open_slots': [{'kind': '分析', 'line': '科技', 'withdrawn_id': 'prior',
+                                 'requires_heavy': True, 'requires_draft': True}],
+                 'reserves': {}, 'declined_reserves': {'sample': old}}
+        edition._write_evidence_document(self.root, STAMP, {'date': STAMP, 'stories': [], 'recovery': state})
+        ticket = self.root / 'desk' / '稿件' / STAMP / '.copy-failures' / 'sample.assignment.json'
+        ticket.parent.mkdir(parents=True)
+        ticket.write_text(json.dumps(dict(attempts=2, revision_failed=True, last_error=reason)), encoding='utf8')
+        self.assertIn('sample', lineup_recovery.status(self.root, STAMP)['declined_reserves'])
+        with patch.object(source_archive, 'require_collected_sources') as sources, \
+             patch.object(api, 'complete', return_value=self.response('\n\n'.join(['甲'*800, '乙'*800, '丙'*800]))):
+            result = desk._write_reserve(self.root, STAMP, 'sample')
+        sources.assert_called_once()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['replacement_id'], 'sample')
+        self.assertEqual(result['open_slots'], [])
+        self.assertTrue((ticket.parent.parent / 'sample.md').is_file())
+        saved = edition._read_evidence_document(self.root, STAMP)
+        self.assertEqual(saved['recovery']['withdrawn']['prior']['previous_length_rejection'], reason)
 
     def test_disconnect_then_restart_resumes_same_original_and_feedback(self):
         first = '首稿没有达到篇幅。'

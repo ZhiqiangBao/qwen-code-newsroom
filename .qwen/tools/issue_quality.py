@@ -226,9 +226,9 @@ def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
                 units += 1
             if kind == "普通" and chars < 350:
                 errors.append(f"{pid} 普通稿 {sid} 正文不足 350 字：{chars}")
-            if (kind in {"深挖", "分析"} and han >= 2500 and len(page["stories"]) == 1
+            if (kind in {"深挖", "分析"} and index > 0 and catalog.fits_inner_page(chars) and len(page["stories"]) == 1
                 and "n2" in item["flow"] and not any(fig["wide"] for fig in page["figures"])):
-                heavy.append({"page": pid, "id": sid, "han": han})
+                heavy.append({"page": pid, "id": sid, "han": han, "body_chars": chars})
         units += len(briefs)
         page["body_chars"] = page_chars
         total += page_chars
@@ -245,8 +245,8 @@ def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
             if not items or "n2" not in items[0]["flow"]:
                 errors.append("A1 须使用 n2 版式")
         else:
-            maximum = 2400 if wide else 2800
-            if not 2200 <= page_chars <= maximum:
+            maximum = 2400 if wide else catalog.INNER_MAX
+            if not catalog.INNER_MIN <= page_chars <= maximum:
                 errors.append(f"{pid} 正文须为 2200–{maximum} 字，实际 {page_chars}")
         if wide > 1 or (wide and len(page["stories"]) != 1):
             errors.append(f"{pid} 仅独占版位的主稿可配一张通栏图")
@@ -287,7 +287,7 @@ def check_issue(document: str, stories: dict, *, legacy: bool = False) -> dict:
     if total < 18000:
         errors.append(f"全刊正文不足 18000 字：{total}")
     if not heavy:
-        errors.append("缺少正文至少 2500 个汉字、独占 n2 且无 wide 图的长稿")
+        errors.append("缺少正文 2200–2800 字、独占 n2 且无 wide 图的长稿")
     if not 2 <= figures <= 5:
         errors.append(f"全刊须有 2–5 张文章配图，实际 {figures} 张")
     return {"ok": not errors, "errors": errors, "pages": pages, "figures": figures, "body_chars": total,

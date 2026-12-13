@@ -8,6 +8,7 @@ import re
 from datetime import timedelta
 from pathlib import Path
 
+import catalog
 import copywrite
 import edition
 import lineup_recovery
@@ -384,9 +385,9 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
         if story["kind"] == "分析" and quality["body_chars"] < 350:
             record_failure("常规分析正文不足 350 字")
             return {"ok": False, "id": sid, "code": "revision_length", "error": "常规分析正文不足 350 字", "attempts": attempts + 1}
-        if old["kind"] in {"分析", "深挖"} and old_quality["han"] >= 2500 and quality["han"] < 2500:
-            record_failure("原重稿须保留至少 2500 个汉字")
-            return {"ok": False, "id": sid, "code": "revision_heavy", "error": "原重稿须保留至少 2500 个汉字", "attempts": attempts + 1}
+        if old["kind"] in {"分析", "深挖"} and catalog.fits_inner_page(old_quality["body_chars"]) and not catalog.fits_inner_page(quality["body_chars"]):
+            record_failure("原重稿须保持内页正文 2200–2800 字")
+            return {"ok": False, "id": sid, "code": "revision_heavy", "error": "原重稿须保持内页正文 2200–2800 字", "attempts": attempts + 1}
         if not min_chars <= quality["body_chars"] <= max_chars:
             record_failure(f"修订正文 {quality['body_chars']} 字，不在 {min_chars}–{max_chars} 字范围内")
             return {"ok": False, "id": sid, "code": "revision_length",

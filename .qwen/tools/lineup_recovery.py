@@ -204,6 +204,13 @@ def parse_reserves(root: Path, stamp: str, rows: object, active: set[str]) -> di
     return out
 
 
+def _slot_advice(requires_draft: bool) -> str:
+    return (("备选写成合格稿后接替，可用 write_reserve 交写稿工位处理。" if requires_draft else
+             "优先已有成稿，也可提交有原件的备选另行约稿。") +
+            "须有本期可定位原件和事实引用，可跨线重排。重稿按内页正文 2200–2800 字验收。"
+            "接替后重排并重新核稿、核图和终审，不得重新使用已撤稿件。")
+
+
 def _slot(root: Path, stamp: str, story: dict, reason: str, stories: dict, state: dict) -> dict:
     sid = story["id"]
     headline = False
@@ -222,16 +229,14 @@ def _slot(root: Path, stamp: str, story: dict, reason: str, stories: dict, state
     return {"withdrawn_id": sid, "slot_origin": origin, "line": story["line"], "kind": story["kind"],
             "window_start": (end - timedelta(days=7)).isoformat(), "window_end_exclusive": stamp,
             "requires_heavy": False, "requires_draft": requires_draft, "headline": headline, "reason": reason,
-            "next": (("该席位的替补再次失败，只收已有完整合格成稿的备选；" if requires_draft else "优先已有成稿，也可提交有原件的备选另行约稿；") +
-                     "须有本期可定位原件和事实引用，可跨线重排；重稿需满足 2500 汉字；"
-                     "接替后重排并重新核稿、核图和终审，不得重新使用已撤稿件。")}
+            "next": _slot_advice(requires_draft)}
 
 
 def _balance_heavy(root: Path, stamp: str, document: dict, state: dict) -> bool:
     """Assign at most one issue-wide long-form obligation to open slots.
 
     A finished qualifying long article, or an active long-form assignment that
-    targets at least 2500 characters, already owns that obligation. Neither is
+    targets a full inner page, already owns that obligation. Neither is
     a publication approval: normal quality/review still require a real draft.
     """
     slots = state["open_slots"]
@@ -245,14 +250,14 @@ def _balance_heavy(root: Path, stamp: str, document: dict, state: dict) -> bool:
         if path.is_file():
             try:
                 quality = _draft_check(story, path.read_text(encoding="utf-8-sig"))
-                if quality["han"] >= 2500:
+                if catalog.fits_inner_page(quality["body_chars"]):
                     covered = True
                     break
                 # A completed short draft cannot satisfy a prospective target.
                 continue
             except (OSError, UnicodeError, ValueError):
                 pass
-        if copywrite._target(story) >= 2500:
+        if copywrite._target(story) >= catalog.INNER_MIN:
             covered = True
             break
     eligible = [slot for slot in slots if slot.get("kind") == "分析"
@@ -285,9 +290,9 @@ def _eligible(slot: dict, record: dict) -> bool:
         if kind not in {"分析", "深挖"}:
             return False
         quality = record.get("draft_quality")
-        if quality is not None and quality.get("han", 0) < 2500:
+        if quality is not None and not catalog.fits_inner_page(quality.get("body_chars", 0)):
             return False
-        if quality is None and copywrite._target(story) < 2500:
+        if quality is None and copywrite._target(story) < catalog.INNER_MIN:
             return False
     if slot.get("headline"):
         if kind not in {"普通", "深挖"}:
@@ -335,7 +340,7 @@ def _heavy_handoff(slot: dict, record: dict, slots: list[dict]) -> dict | None:
     quality = record.get("draft_quality") or {}
     if (slot.get("kind") != "分析" or not slot.get("requires_heavy")
             or record.get("story", {}).get("kind") != "分析" or record.get("draft") is None
-            or quality.get("han", 0) >= 2500 or not _eligible({**slot, "requires_heavy": False}, record)):
+            or quality.get("body_chars", 0) >= catalog.INNER_MIN or not _eligible({**slot, "requires_heavy": False}, record)):
         return None
     return next((other for other in slots if other is not slot and not other.get("headline")
                  and other.get("kind") in {"普通", "深挖"}), None)
@@ -367,6 +372,8 @@ def _fill(root: Path, stamp: str, document: dict, state: dict, created: list) ->
             if handoff is not None:
                 handoff["requires_heavy"] = True
             state["withdrawn"][slot["withdrawn_id"]]["replacement_id"] = sid
+            if record.get("previous_length_rejection"):
+                state["withdrawn"][slot["withdrawn_id"]]["previous_length_rejection"] = record["previous_length_rejection"]
             del state["reserves"][sid]
             replacements.append({"withdrawn_id": slot["withdrawn_id"], "replacement_id": sid,
                                  "line": record["story"]["line"], "kind": record["story"]["kind"],
@@ -397,7 +404,7 @@ def _close_surplus(root: Path, stamp: str, document: dict, state: dict) -> list[
         except (OSError, UnicodeError, ValueError):
             return []
         total += quality["body_chars"]
-        heavy = heavy or (story["kind"] in {"深挖", "分析"} and quality["han"] >= 2500)
+        heavy = heavy or (story["kind"] in {"深挖", "分析"} and catalog.fits_inner_page(quality["body_chars"]))
         if story["kind"] in {"普通", "深挖"} and 800 <= quality["body_chars"] <= 1200:
             try:
                 edition.check_headline(story)
@@ -429,6 +436,36 @@ def _commit(root: Path, stamp: str, document: dict, state: dict, created: list) 
         raise
 
 
+def legacy_length_only(record: dict) -> bool:
+    """Only the retired Han-count check qualifies for reassignment under new rules."""
+    return (record.get("story", {}).get("kind") in {"分析", "深挖"}
+            and bool(re.fullmatch(r"重稿正文 [0-9]+ 个汉字，不足 2500 个汉字", record.get("reason") or "")))
+
+
+def reopen_length_reserve(root: Path, stamp: str, sid: str) -> None:
+    """Called under both locks when the editor requests this specific reserve."""
+    document = edition._read_evidence_document(root, stamp)
+    state = edition._recovery_state(document)
+    old = state["declined_reserves"].get(sid)
+    if not old or not legacy_length_only(old) or not state["open_slots"]:
+        return
+    story = old["story"]
+    if sid in state["withdrawn"] or sid in state["reserves"] or _draft_path(root, stamp, sid).exists():
+        return
+    if any(item["id"] == sid for item in document["stories"]) or _duplicates_active(story, document):
+        return
+    del state["declined_reserves"][sid]
+    if duplicates_withdrawn(story, state) or not any(
+            _eligible({**slot, "requires_draft": False}, {"story": story}) for slot in state["open_slots"]):
+        return
+    import source_archive
+    source_archive.require_collected_sources(root, stamp, [story])
+    record = _reserve_record(root, stamp, story)
+    record["previous_length_rejection"] = old["reason"]
+    state["reserves"][sid] = record
+    _commit(root, stamp, document, state, [])
+
+
 def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withdrawn_id: str = "", closed: list | None = None,
             document: dict | None = None) -> dict:
     first = replacements[0] if replacements else {}
@@ -436,12 +473,15 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
                   for sid, item in state["reserves"].items()}
     return {"ok": True, "date": stamp, "changed": changed, "withdrawn_id": withdrawn_id or first.get("withdrawn_id", ""),
             "replacement_id": first.get("replacement_id", ""), "replacements": replacements,
-            "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": copy.deepcopy(state["open_slots"]),
+            "closed_without_replacement": closed or [], "layout_stale": changed or bool(state["open_slots"]), "open_slots": [
+                {**copy.deepcopy(slot), "next": _slot_advice(slot.get("requires_draft", False))}
+                for slot in state["open_slots"]],
             "reserve_ids": sorted(state["reserves"]),
             "declined_reserves": {sid: {"id": sid, "title": record.get("story", {}).get("title", ""),
                                           "line": record.get("story", {}).get("line", ""),
                                           "kind": record.get("story", {}).get("kind", ""),
-                                          "reason": record.get("reason", "")}
+                                          "reason": record.get("reason", ""),
+                                          "can_reassign_under_page_rule": legacy_length_only(record)}
                                   for sid, record in sorted(state.get("declined_reserves", {}).items())},
             "reserve_details": [{"id": sid, "title": item["story"]["title"],
                                  "line": item["story"]["line"], "kind": item["story"]["kind"],
@@ -456,7 +496,7 @@ def _result(stamp: str, state: dict, replacements: list, *, changed: bool, withd
                                                          or _heavy_handoff(slot, {**item, "draft": "待生成合格稿",
                                                                                   "draft_quality": {"han": 0}}, state["open_slots"]) is not None)]}
                                 for sid, item in sorted(state["reserves"].items())],
-            "next": (("该席位已连续失败，请提交已有完整合格成稿的备选 reserve，或待其余稿满足整期条件后裁位。"
+            "next": (("备选可交 write_reserve 成稿后接替，或待其余稿满足整期条件后裁位。"
                        if any(slot.get("requires_draft") for slot in state["open_slots"]) else
                        "提交有原件的备选 reserve；保留其他稿件继续写作。") if state["open_slots"] else
                      "重新预算、排版、生成候选并进行独立核稿、核图和终审。" if changed else "继续现有编辑流程。")}
@@ -550,6 +590,8 @@ def reserve(root: Path, stamp: str, story: dict, draft: str | None = None) -> di
             source_archive.require_collected_sources(root, stamp, [record["story"]])
         if previous_record is not None and previous_record != record:
             previous = previous_record
+            if previous.get("previous_length_rejection"):
+                record["previous_length_rejection"] = previous["previous_length_rejection"]
             changed_fields = {k for k in previous["story"].keys() | record["story"].keys()
                               if previous["story"].get(k) != record["story"].get(k)}
             if previous.get("draft") is not None or changed_fields - {"target_chars"}:
@@ -605,6 +647,8 @@ def decline_exhausted(root: Path, stamp: str, sid: str | None = None) -> list[st
                 if not exhausted:
                     continue
                 state["declined_reserves"][candidate] = {"story": copy.deepcopy(record["story"]), "reason": reason}
+                if record.get("previous_length_rejection"):
+                    state["declined_reserves"][candidate]["previous_length_rejection"] = record["previous_length_rejection"]
                 del state["reserves"][candidate]
                 declined.append(candidate)
             if declined:

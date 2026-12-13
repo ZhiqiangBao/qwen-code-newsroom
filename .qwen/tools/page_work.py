@@ -287,7 +287,8 @@ def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None,
     figure, and do not assert that the independent figure requirement is met.
     """
     quality = packed["quality"]
-    if not quality.get("ok"):
+    short = not quality.get("ok") and quality.get("volume_only") and not _projecting
+    if not quality.get("ok") and not short:
         return {"ok": False, "pages": [], "actions": ["正文预审未通过，先处理质量报告中的待返工稿件。"]}
     evidence = edition.load_evidence(root, stamp) if stories is None else stories
     rows = {row["id"]: row for row in quality["items"]}
@@ -301,7 +302,7 @@ def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None,
             return {"ok": False, "pages": [], "actions": [f"{sid} 未通过预审或采访线无对应版面，请核对。"]}
         stories.append({"id": sid, "line": item["line"], "kind": item["kind"],
                         "chars": rows[sid]["body_chars"], "heavy": sid in quality["heavy_ids"]})
-    if sum(s["chars"] for s in stories) < 18000 or not any(s["heavy"] for s in stories):
+    if (not short and sum(s["chars"] for s in stories) < 18000) or not any(s["heavy"] for s in stories):
         return {"ok": False, "pages": [], "actions": ["全刊正文不足 18000 字或缺少合格重稿，请先按正文预审补足。"]}
 
     @lru_cache(None)
@@ -352,6 +353,13 @@ def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None,
         except (ValueError, KeyError, TypeError):
             continue
         leads.append(i)
+    if short:
+        result = {"ok": False, "pages": [], "actions": list(quality["errors"])}
+        proposal = _revision_projection(root, stamp, packed, evidence, stories, leads)
+        if proposal:
+            result["revision_plan"] = proposal
+            result["actions"].insert(0, "优先补足缺字版面，可同时解决全刊缺口。逐篇核实修订后重新 pack。")
+        return result
     # Preserve the existing A1 choice when it is still an eligible headline.
     # A previous layout may be stale as a whole; its lead is only a preference,
     # and the full partition below must still pass with the current lineup.
@@ -542,6 +550,8 @@ def _revision_projection(root: Path, stamp: str, packed: dict, evidence: dict,
     projected = {**packed, "quality": {**packed["quality"], "items": [
         {**row, "body_chars": sizes.get(row["id"], row["body_chars"])} for row in packed["quality"]["items"]]}}
     projected["quality"]["body_chars"] = sum(row["body_chars"] for row in projected["quality"]["items"])
+    if projected["quality"].get("volume_only") and projected["quality"]["body_chars"] >= 18000:
+        projected["quality"].update(ok=True, volume_only=False, errors=[])
     checked = plan(root, stamp, projected, stories=evidence, _projecting=True)
     if not checked["ok"] or any(not page.get("lead") for page in checked["pages"]):
         return None

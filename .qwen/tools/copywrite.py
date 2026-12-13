@@ -1243,6 +1243,7 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
                             key=lambda row: row["target"] - row["body_chars"], reverse=True)
         pending.extend(row["id"] for row in candidates)
     return {"ok": not errors, "errors": errors, "body_chars": total, "heavy_ids": heavy,
+            "volume_only": total < 18000 and len(errors) == 1,
             "heavy_reassignments": reassignments, "items": rows, "pending_ids": pending,
             "actions": [{"id": sid, "action": _advice(stories[sid])} for sid in pending],
             "action": ("按 pending_ids 先补抓原件并更新证据表，再定向返工；若材料不足，"

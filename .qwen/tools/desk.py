@@ -956,7 +956,7 @@ def cmd_pack(args) -> dict:
     result["recovery"] = lineup_recovery.status(root, stamp)
     if not result["quality"]["ok"] or result["recovery"].get("open_slots"):
         copywrite.resume_lineup(root, stamp, result, result)
-    if result["quality"]["ok"]:
+    if result["quality"]["ok"] or (result["quality"].get("volume_only") and not result["recovery"].get("open_slots")):
         result["pagination"] = page_work.plan(root, stamp, result)
     if result["recovery"].get("open_slots") or not result.get("pagination", {}).get("ok"):
         result["page_work"] = page_work.save(root, stamp, result, result["recovery"])

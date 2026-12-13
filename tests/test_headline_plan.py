@@ -63,6 +63,19 @@ class HeadlinePlanTests(unittest.TestCase):
                 row['body_chars'] += 95
         self.assertTrue(self.plan()['ok'])
 
+    def test_underfilled_issue_reports_page_gap_without_passing_or_changing_quality(self):
+        self.rows[-1]['body_chars'] = 1933
+        quality = {'ok': False, 'volume_only': True, 'errors': ['正文不足'], 'body_chars': 17933,
+                   'items': self.rows, 'heavy_ids': [self.heavy]}
+        result = page_work.plan(self.root, self.stamp, {'quality': quality, 'items': self.items},
+                                stories=self.evidence)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['pages'], [])
+        self.assertEqual(result['revision_plan']['revisions'][0]['page_extra_range'], [267, 867])
+        self.assertFalse(quality['ok'])
+        self.assertEqual(quality['body_chars'], 17933)
+        self.assertEqual(self.rows[-1]['body_chars'], 1933)
+
     def test_companion_wins_when_both_front_choices_are_possible(self):
         result = self.plan()
         self.assertTrue(result['ok'], result)

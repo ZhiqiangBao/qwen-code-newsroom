@@ -675,7 +675,8 @@ def _preflight_queue(root: Path, stamp: str) -> dict:
         else:
             review.append(sid)
     queue = {"status": "pending" if review or returned or missing else "ready",
-             "review_ids": review, "returned_ids": returned, "missing_ids": missing}
+             "review_ids": review, "returned_ids": returned, "missing_ids": missing,
+             "headline_edit": "仅改见报标题用稿件 hed，选题 title 不随之改动。无需重算 evidence_digest，改稿后重审该稿。"}
     if review or returned:
         queue["action"] = ("可与其他稿件处理、分版并行。将 review_ids 分派给独立 copy-check，逐篇用 "
                            "review_inputs(group='drafts',id=稿号) 核对并 put 稿件预审。"

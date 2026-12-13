@@ -62,11 +62,11 @@ $env:PYTHONIOENCODING = 'utf-8'
 $runDir = Join-Path $PSScriptRoot ('schedule/{0}/{1}-qwen-{2}' -f $stamp, (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID)
 New-Item -ItemType Directory -Path $runDir -Force | Out-Null
 $log = Join-Path $runDir 'qwen.log'
-$prompt = "Issue date: $stamp" + [Environment]::NewLine + (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'weekly_prompt.txt') -Raw -Encoding UTF8)
+$prompt = "Issue date: $stamp" + [Environment]::NewLine + "Project root for all desks: $PSScriptRoot" + [Environment]::NewLine + (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'weekly_prompt.txt') -Raw -Encoding UTF8)
 
 # Windows PowerShell represents native stderr as error records when merged.
 $ErrorActionPreference = 'Continue'
-& $NodePath $QwenCli -p $prompt --approval-mode auto-edit --allowed-mcp-server-names desk --max-wall-time 4h --output-format stream-json 2>&1 |
+& $NodePath $QwenCli -p $prompt --approval-mode auto-edit --exclude-tools agent task --allowed-mcp-server-names desk --max-wall-time 4h --output-format stream-json 2>&1 |
     ForEach-Object { $_.ToString() } | Out-File -LiteralPath $log -Encoding utf8
 $qwenExit = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'

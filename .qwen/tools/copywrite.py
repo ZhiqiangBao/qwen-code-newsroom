@@ -625,7 +625,7 @@ def _draft_story(root: Path, story: dict, chars: int | None = None, minimum_char
             user += (f"\n硬性版面范围：正文 {minimum_chars}–{maximum_chars} 字（不含标题、图注及出处）。"
                      "每个数字或英文单词计一字，标点不计。请按上述范围组织段落，核对全文后输出。")
         if prior_body is not None:
-            user += (f"\n原正文 {count_chars(prior_body)} 字。以下旧正文仅作结构与篇幅参照，"
+            user += (f"\n原正文 {count_chars(prior_body)} 字。原稿随退单提供，沿用其中可用的段落、结构和材料，按退修意见处理，"
                      "只能保留现有证据表中可核的事实；证据不支持的内容删除，不把旧稿当新增来源。"
                      "按实际范围缩写或扩写，不重复、不编造、不凑字。\n旧正文：\n" + prior_body)
             deficit = minimum_chars - count_chars(prior_body)
@@ -1013,6 +1013,10 @@ def _write_copy(
     return_path = root / "desk" / "稿件" / stamp / ".copy-failures" / f"{slug}.return.json"
     prior_bytes = path.read_bytes() if path.is_file() else None
     if prior_bytes is not None:
+        import copy_review
+        if copy_review.adopted(root, stamp, slug):
+            return {"ok": True, "id": slug, "path": path.relative_to(root).as_posix(), "unchanged": True,
+                    "action": "已采用，文字和篇幅交编辑处理，改动处由主编复核。"}
         prior_meta, prior_body = parse_front(prior_bytes.decode("utf-8-sig"))
         if (prior_meta.get("id") == slug and prior_meta.get("kind") == story["kind"]
                 and prior_meta.get("evidence_digest") == edition.story_digest(story)):
@@ -1237,16 +1241,12 @@ def _edition_quality(root: Path, stories: dict, items: list) -> dict:
     for row in rows:
         errors.extend(f"{row['id']}：{error}" for error in row["errors"])
     pending = [row["id"] for row in rows if not row["ok"]]
-    if total < 18000:
-        candidates = sorted((row for row in rows if row["ok"] and row["id"] not in heavy and not row.get("heavy_reassigned")
-                             and row["target"] > row["body_chars"]),
-                            key=lambda row: row["target"] - row["body_chars"], reverse=True)
-        pending.extend(row["id"] for row in candidates)
     return {"ok": not errors, "errors": errors, "body_chars": total, "heavy_ids": heavy,
             "volume_only": total < 18000 and len(errors) == 1,
             "heavy_reassignments": reassignments, "items": rows, "pending_ids": pending,
             "actions": [{"id": sid, "action": _advice(stories[sid])} for sid in pending],
-            "action": ("按 pending_ids 先补抓原件并更新证据表，再定向返工；若材料不足，"
+            "action": ("仅全刊缺字，主编按缺口配同版短讯、资料栏或换稿。" if total < 18000 and len(errors) == 1 else
+                       "按 pending_ids 先补抓原件并更新证据表，再定向返工；若材料不足，"
                        "从对应采访线 feed 的窗口内候选核实新选题并替换，重新预算。不可凑字或编造。" if errors else "")}
 
 
@@ -1350,11 +1350,12 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False,
     def jobs(packed: dict) -> tuple[list, list]:
         quality = packed["quality"]
         rows = {row["id"]: row for row in quality["items"]}
-        initial, deferred, expansion = [], [], []
+        import copy_review
+        initial, deferred = [], []
         for st in selected:
             sid = st["id"]
             row = rows.get(sid)
-            if row is None or row.get("heavy_reassigned"):
+            if row is None or row.get("heavy_reassigned") or copy_review.adopted(root, stamp, sid):
                 continue
             digest = edition.story_digest(st)
             failed = record(failure_dir / f"{sid}.json", digest)
@@ -1393,29 +1394,11 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False,
                                      "code": "assignment_unverified", "evidence": _evidence_status(st),
                                      "attempts": rounds, "deferred": True, "action": "核查原稿、写手和退修状态。"})
                 else:
-                    initial.append((st, "draft", row, rounds))
+                    initial.append((st, rounds))
                 continue
-            volume = record(failure_dir / f"{sid}.volume.json", digest)
-            if (volume.get("result") == "needs_evidence"
-                    and (volume.get("writer_revision") != WRITER_REVISION
-                         or (volume.get("code") == "completion_truncated"
-                             and volume.get("writer_signature") != _writer_signature(st)))):
-                volume = {}
-            if (quality["body_chars"] < 18000 and sid not in quality["heavy_ids"] and not row.get("heavy_reassigned")
-                    and row["target"] > row["body_chars"]):
-                if not volume:
-                    expansion.append((st, "volume", row, 0))
-                else:
-                    truncated = volume.get("code") == "completion_truncated"
-                    deferred.append({"ok": False, "id": sid,
-                                     "error": "扩稿接口报告输出截断" if truncated else "本证据下扩稿已尝试，仍需补料或换题",
-                                     "code": volume.get("code") or "", "evidence": _evidence_status(st),
-                                     "deferred": True, "action": (("核查模型允许的输出与上下文上限，调整写稿预算后再试；"
-                                                                   if truncated else "") + _advice(st))})
         # Give independent untouched stories a turn before retrying one failed story.
-        initial.sort(key=lambda job: job[3])
-        expansion.sort(key=lambda job: job[2]["target"] - job[2]["body_chars"], reverse=True)
-        return initial + expansion, deferred
+        initial.sort(key=lambda job: job[1])
+        return initial, deferred
 
     def replacements(deferred: list, quality: dict) -> list:
         candidates = [sid for sid in quality["heavy_ids"] if assignment(sid).get("attempts", 0) < 2]
@@ -1466,7 +1449,7 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False,
     failure = None
     service_failed = False
     if available:
-        st, mode, row, attempts = available[0]
+        st, attempts = available[0]
         sid = st["id"]
         digest = edition.story_digest(st)
         writer_signature = _writer_signature(st)
@@ -1479,21 +1462,18 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False,
             alternatives = [key for key in api.eligible_routes(role) if key != previous_route]
         except (OSError, ValueError, TypeError):
             alternatives = []
-        exclude = {previous_route} if mode == "draft" and attempts and previous_route and alternatives else set()
+        exclude = {previous_route} if attempts and previous_route and alternatives else set()
         assignment_path = failure_dir / f"{sid}.assignment.json"
-        if mode == "draft":
-            _atomic_text(assignment_path, json.dumps({"attempts": attempts + 1, "route_key": previous_route,
-                         "status": "in_flight"}, ensure_ascii=False))
+        _atomic_text(assignment_path, json.dumps({"attempts": attempts + 1, "route_key": previous_route,
+                     "status": "in_flight"}, ensure_ascii=False))
         one = _write_copy(root, stamp, sid, st["title"], st["line"], st["kind"], st.get("source") or "",
-                          minimum_chars=row["body_chars"] + 1 if mode == "volume" else 0,
-                          recovery=bool(attempts) or mode == "volume", exclude_routes=exclude)
-        done.append({**one, "volume_rework": mode == "volume"})
+                          recovery=bool(attempts), exclude_routes=exclude)
+        done.append({**one, "volume_rework": False})
         if one.get("code") == "obsolete":
-            if mode == "draft":
-                if prior_assignment:
-                    _atomic_text(assignment_path, json.dumps(prior_assignment, ensure_ascii=False))
-                else:
-                    assignment_path.unlink(missing_ok=True)
+            if prior_assignment:
+                _atomic_text(assignment_path, json.dumps(prior_assignment, ensure_ascii=False))
+            else:
+                assignment_path.unlink(missing_ok=True)
             return {"ok": False, "date": stamp, "id": sid, "code": "obsolete", "continue": False,
                     "error": one.get("error"), "failures": [one], "items": done,
                     "pending_ids": [], "replacement_requests": [],
@@ -1506,34 +1486,23 @@ def _copy_materials(root: Path, stamp: str, ids: str = "", force: bool = False,
             if one.get("code") == "completion_truncated":
                 _atomic_text(service_path, json.dumps({"code": "completion_truncated", "id": sid,
                              "writer_signature": writer_signature}, ensure_ascii=False))
-            if service_failed and mode == "draft":
+            if service_failed:
                 if prior_assignment:
                     _atomic_text(assignment_path, json.dumps(prior_assignment, ensure_ascii=False))
                 else:
                     assignment_path.unlink(missing_ok=True)
-            if not service_failed and mode == "draft":
+            else:
                 _atomic_text(failure_dir / f"{sid}.assignment.json", json.dumps({
                     "attempts": 2 if one.get("revision_failed") else 1,
                     "revision_failed": bool(one.get("revision_failed")), "route_key": one.get("route_key") or previous_route,
                     "last_error": one.get("error") or "copy failed", "last_code": one.get("code") or ""}, ensure_ascii=False))
                 if one.get("revision_failed"):
                     (failure_dir / f"{sid}.return.json").unlink(missing_ok=True)
-            if not service_failed:
-                if mode == "volume":
-                    _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
-                                 "result": "needs_evidence", "code": one.get("code") or "",
-                                 "writer_revision": WRITER_REVISION, "writer_signature": writer_signature}, ensure_ascii=False))
-                    if one.get("revision_failed"):
-                        (failure_dir / f"{sid}.return.json").unlink(missing_ok=True)
-                else:
-                    _atomic_text(failure_dir / f"{sid}.json", json.dumps({"evidence_digest": digest,
-                                 "attempts": 2 if one.get("code") == "completion_truncated" else attempts + 1,
-                                 "error": one.get("error") or "copy failed", "code": one.get("code") or "",
-                                 "writer_revision": WRITER_REVISION, "writer_signature": writer_signature}, ensure_ascii=False))
+                _atomic_text(failure_dir / f"{sid}.json", json.dumps({"evidence_digest": digest,
+                             "attempts": 2 if one.get("code") == "completion_truncated" else attempts + 1,
+                             "error": one.get("error") or "copy failed", "code": one.get("code") or "",
+                             "writer_revision": WRITER_REVISION, "writer_signature": writer_signature}, ensure_ascii=False))
             failure = one
-        elif mode == "volume":
-            _atomic_text(failure_dir / f"{sid}.volume.json", json.dumps({"evidence_digest": digest,
-                         "result": "improved", "writer_revision": WRITER_REVISION}, ensure_ascii=False))
         else:
             if prior_assignment:
                 _atomic_text(assignment_path, json.dumps(prior_assignment, ensure_ascii=False))
@@ -1790,6 +1759,8 @@ def compose(root: Path, stamp: str, lineup: dict | None = None) -> dict:
         *(['<link rel="stylesheet" href="css/page-spacing.css" />']
           if any(p.get("spacing") == "compact" for p in pages) else []),
         '<link rel="stylesheet" href="css/paper-frame.css" />',
+        *([f'<link rel="stylesheet" href="desk/版式/{stamp}.fit.css" />']
+          if (root / "desk" / "版式" / f"{stamp}.fit.css").is_file() else []),
         "</head>",
         "<body>",
         f'<nav class="nav">\n{nav}\n</nav>',

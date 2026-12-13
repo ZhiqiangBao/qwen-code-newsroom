@@ -19,6 +19,22 @@ def _record_path(root: Path, stamp: str, sid: str) -> Path:
     return folder / (sid + '.json')
 
 
+def _accepted_path(root, stamp, sid):
+    return _record_path(root, stamp, sid).parent.parent / "已采用" / (sid + ".json")
+
+
+def adopted(root, stamp, sid):
+    """Acceptance ends author returns. It never certifies subsequent edits for print."""
+    for path in (_accepted_path(root, stamp, sid), _record_path(root, stamp, sid)):
+        if not path.is_file():
+            continue
+        record = json.loads(path.read_text("utf-8-sig"))
+        if (record.get("id") == sid and record.get("date") == stamp
+                and record.get("status") == "通过"):
+            return record
+    return None
+
+
 def _resolved_production_only(record: dict, edits: list[dict]) -> bool:
     """Recognize a narrowly described *remaining* production-only defect."""
     if record.get('reader_sha256') or record.get('status') not in {'硬伤', '待核'}:
@@ -129,7 +145,8 @@ def inputs(root: Path, stamp: str, sid: str = '', *, include_originals: bool = T
     eligible = [key for key in ids if sid or rows[key]['status'] != 'ready'] if include_originals else []
     if eligible:
         import source_archive
-        originals = source_archive.available_originals(root, stamp)
+        keys = {catalog.canonical_url(src["url"]) for key in eligible for src in stories[key]["sources"]}
+        originals = source_archive.available_originals(root, stamp, keys=keys)
         for key in eligible:
             story = stories[key]
             sources = {source['id']: source for source in story['sources']}
@@ -192,6 +209,14 @@ def save(root: Path, stamp: str, record: dict) -> dict:
         record = {**record, 'reader_sha256': current['reader_sha256']}
         validate(record, stamp, current)
         target = _record_path(root, stamp, sid)
+        accepted = adopted(root, stamp, sid)
+        if record["status"] == "通过":
+            meta, body = copywrite.parse_front((root / current["draft"]).read_text("utf-8-sig"))
+            accepted = {**record, "text": catalog.edit_reader_text(body)[0].strip(),
+                        "meta": {k: catalog.edit_reader_text(str(meta.get(k) or ""))[0]
+                                 for k in ("kicker", "hed", "deck", "by")}}
+        if accepted:
+            publish._atomic_write(_accepted_path(root, stamp, sid), json.dumps(accepted, ensure_ascii=False).encode())
         publish._atomic_write(target, (json.dumps(record, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
     if record['status'] == '通过':
         import print_copy

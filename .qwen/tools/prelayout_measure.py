@@ -32,7 +32,7 @@ def paper_errors(page: dict) -> list[str]:
     return issues
 
 
-def measure(path: str | Path, target_ratio: float = TARGET_RATIO) -> dict:
+def measure(path: str | Path, target_ratio: float = TARGET_RATIO, *, fit=False) -> dict:
     source = Path(path).resolve()
     if not source.is_file():
         return {"ok": False, "error": f"missing html: {source}"}
@@ -50,6 +50,49 @@ window.addEventListener('load', async () => {
   const target = TARGET, pages = [];
   const rect = e => e.getBoundingClientRect();
   for (const page of document.querySelectorAll('.page')) {
+
+    const beforeFit = rect(page).height;
+    let fitCSS = '';
+    if (FIT_ENABLED && /^[a-f]\d+$/.test(page.id)) {
+      const style = document.createElement('style');
+      document.head.append(style);
+      const id = '#' + page.id, base = id + ' .flow';
+      const first = rect(page).height;
+      const wide = page.querySelector('.article-figure.wide');
+      const ideal = 1405;
+      let score = Math.abs(first - ideal);
+      if (first < 1368 || first > 1440) {
+        const sizes = [13.5,14,13.25,13,12.75,12.5,14.5,15,15.5,16];
+        const headings = wide ? [100,94,88,82,76] : ['normal', 'compact', 'spread', 'series', 'news'];
+        for (const heading of headings) {
+          for (const size of sizes) {
+            if (size>14 && first>1440 || score<3) continue;
+            let rules = wide ? base+' figure.article-figure.wide{column-span:all;width:'+heading+'%;margin:0 auto 12px}'+
+                base+' figure.article-figure.wide img{max-height:none;height:auto;width:100%;object-fit:contain}' : '';
+            if (heading==='compact') rules += base+' .article-heading .hed{font-size:18px;line-height:1.13;margin-bottom:4px}'+base+' .deck{font-size:12.5px;line-height:1.4;margin-bottom:4px}'+base+' .article-heading .by{margin-bottom:5px}';
+            if (heading==='spread') rules += base+' article:first-child>.article-heading{column-span:all;margin-bottom:10px}'+base+' article:first-child .hed{font-size:25px;line-height:1.18}';
+            if (heading==='series') rules += base+' .article-heading{column-span:all;margin:0 0 6px}'+base+' .article-heading .hed{font-size:19px;line-height:1.15;margin-bottom:4px}'+base+' .deck{font-size:13px;line-height:1.4;margin-bottom:4px}';
+            if (heading==='news') rules += base+'{column-gap:12px}'+base+' .article-heading .hed{font-size:17px;line-height:1.15;margin-bottom:3px}'+base+' .deck{font-size:12.5px;line-height:1.35;margin-bottom:3px}'+base+' .by{margin-bottom:4px}'+base+' .article-sources{margin-top:4px;padding-top:3px}'+base+' article{margin-bottom:5px}'+base+' .kicker{margin-bottom:2px}';
+            const measure = (line) => {
+              const css = rules+base+' article>p:not(.article-sources){font-size:'+size+'px;line-height:'+line+';letter-spacing:'+(heading==='news'?'-0.015em':'normal')+'}';
+              style.textContent = css;
+              const h = rect(page).height;
+              const cost = Math.abs(h - ideal) + 10*Math.abs(size-13.5) + 30*Math.abs(line-1.5) + (heading==='normal'?0:7);
+              if (h>=1370 && h<=1437 && cost < score) {score=cost;fitCSS=css;}
+              return h;
+            };
+            let lo=1.45, hi=1.79;
+            const low=measure(lo), high=measure(hi);
+            if (low>1437 || high<1370) continue;
+            for(let i=0;i<6;i++){
+              const mid=Number(((lo+hi)/2).toFixed(3));
+              if(measure(mid)<ideal)lo=mid;else hi=mid;
+            }
+          }
+        }
+        style.textContent = fitCSS;
+      }
+    }
     const flows = [...page.querySelectorAll('.flow')];
     const containers = [page, ...flows];
     const before = containers.map(e => rect(e).height);
@@ -87,7 +130,7 @@ window.addEventListener('load', async () => {
     const flowHeight = flows.reduce((total, f) => total + rect(f).height, 0);
     const fixed = Math.max(0, box.height - flowHeight);
     const delta = target - box.height;
-    pages.push({id: page.id, paper_width_px: box.width, natural_height_px: Math.round(box.height * 100) / 100,
+    pages.push({id: page.id, fit_css:fitCSS, before_fit_px:beforeFit, paper_width_px: box.width, natural_height_px: Math.round(box.height * 100) / 100,
       target_height_px: target, fixed_height_px: Math.round(fixed * 100) / 100,
       available_flow_height_px: Math.round(Math.max(0, target - fixed) * 100) / 100,
       remaining_px: Math.round(delta * 100) / 100, line_height_px: Math.round(line * 100) / 100,
@@ -100,6 +143,7 @@ window.addEventListener('load', async () => {
   document.body.setAttribute('data-prelayout', JSON.stringify({pages}));
 });
 </script>'''.replace('TARGET', str(round(review.PAGE_W * target_ratio, 2)))
+    script = script.replace("FIT_ENABLED", "true" if fit else "false")
     raw = raw.replace('</body>', script + '</body>', 1)
     try:
         edge = review.find_edge()

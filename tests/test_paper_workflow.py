@@ -51,6 +51,22 @@ class PaperWorkflow(unittest.TestCase):
         self.row.update(px=[912, 1400], sha256=hashlib.sha256(self.png.read_bytes()).hexdigest())
         self.result.pop('paper_height_px'); self.result['quality_version'] = 2
         self.receipt(); publish._require_layout(self.folder, 'fp', ['a1'], legacy=True)
+    def test_pack_gives_one_size_plan_without_retrying_all_below_target_stories(self):
+        packed = {'quality': {'ok': False, 'volume_only': True, 'body_chars': 17928,
+                              'items': [{'id': 'a', 'ok': True}], 'pending_ids': ['a', 'b']},
+                  'pagination': {'ok': False, 'revision_plan': {'revisions': [{'id': 'b'}]}},
+                  'items': [{'id': 'a', 'hed': '标题', 'deck': '副题', 'chars': 800}],
+                  'recovery': {'open_slots': []}, 'next': 'copy_lineup', 'continue': True,
+                  'preflight': {'review_ids': ['a']}}
+        summary = desk._pack_summary(packed)
+        self.assertNotIn('next', summary)
+        self.assertNotIn('deck', summary['items'][0])
+        self.assertFalse(summary['quality']['ok'])
+        self.assertEqual(summary['quality']['pending_ids'], [])
+        self.assertEqual(summary['preflight']['review_ids'], ['a'])
+        self.assertEqual(packed['quality']['pending_ids'], ['a', 'b'])
+        self.assertEqual(packed['items'][0]['deck'], '副题')
+
     def test_preflight_queue_keeps_other_work_moving(self):
         rows = {'unchanged': {'status': 'ready'}, 'absent': {'status': 'pending'},
                 'new': {'status': 'pending', 'draft_sha256': 'new'},

@@ -198,7 +198,8 @@ def _editor_files(root: Path, stamp: str, *, selected_only: bool = False) -> lis
         files = [drafts / (sid + '.md') for sid in sorted(edition.load_evidence(root, stamp))]
     else:
         files = sorted(drafts.rglob('*.md'))
-    return [layout / f'{stamp}.json', layout / f'{stamp}.css', *files]
+    fit = layout / f'{stamp}.fit.css'
+    return [layout / f'{stamp}.json', layout / f'{stamp}.css', *([fit] if fit.is_file() else []), *files]
 
 
 def _editor_hashes(root: Path, paths: list[Path]) -> dict[str, str]:

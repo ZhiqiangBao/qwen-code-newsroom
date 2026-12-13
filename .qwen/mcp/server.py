@@ -363,7 +363,7 @@ def review_inputs(date: str, group: str, id: str = "") -> str:
 
 
 @mcp.tool(
-    description="Select verified stories. Use {operation:'fit_layout'} for one writer-managed size reduction from the measured whole-issue plan, then pack again. Submit {operation:'reserve',story,draft?} for a replacement, or {operation:'revise_story',id,evidence_digest,story,min_chars?,max_chars?} to have the writer revise one existing assignment before replacing its copy. Inspect vacancies with {operation:'status'}. After checking originals and alternatives, withdraw a current story with {operation:'withdraw',id,evidence_digest,cause:'missing_source'|'copy_review',reason,alternatives_checked}; copy_review additionally requires current fingerprint and receipt_sha256. Missing-source withdrawals require a completed source-status check with an unverified fact. Resume a registered reserve with {operation:'write_reserve',id}.",
+    description="Select verified stories. Use {operation:'proofread',ids:[...]} for one-pass independent copy checks and precise corrections against archived sources. fit_layout only reports gaps. Use trial_layout then apply_layout with pages chosen by the chief. check_print verifies final proofs. Submit {operation:'reserve',story,draft?} for a replacement, or {operation:'revise_story',id,evidence_digest,draft_sha256,reason:'质量'|'方向'|'材料'|'篇幅',note,paragraphs:[1,3],story?,min_chars?,max_chars?} only for major first-review issues. Use whole:true instead of paragraphs only for a rejected whole draft. Inspect vacancies with {operation:'status'}. After checking originals and alternatives, withdraw a current story with {operation:'withdraw',id,evidence_digest,cause:'missing_source'|'copy_review',reason,alternatives_checked}; copy_review additionally requires current fingerprint and receipt_sha256. Missing-source withdrawals require a completed source-status check with an unverified fact. Resume a registered reserve with {operation:'write_reserve',id}.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )
@@ -372,7 +372,7 @@ def select(date: str, evidence: str) -> str:
         request = json.loads(evidence)
     except ValueError:
         return _json({"ok": False, "error": "evidence 须为 JSON 对象"})
-    writing = isinstance(request, dict) and request.get("operation") in ("reserve", "write_reserve", "revise_story", "fit_layout")
+    writing = isinstance(request, dict) and request.get("operation") in ("reserve", "write_reserve", "revise_story", "fit_layout", "proofread", "check_print", "trial_layout", "apply_layout")
     with _body_tmp(evidence, prefix="desk-evidence-") as body_file:
         return _json(_run(["select", "--date", date, "--body-file", body_file], timeout=3600 if writing else 20))
 

@@ -443,7 +443,7 @@ def plan(root: Path, stamp: str, packed: dict, *, stories: dict | None = None,
         proposal = _revision_projection(root, stamp, packed, evidence, stories, leads)
         if proposal:
             result["revision_plan"] = proposal
-            result["actions"].insert(0, "已找到经精确分版器复核的数值投影；按 revision_plan 用 select.revise_story 逐篇修订，实际落稿后重新 pack。")
+            result["actions"].insert(0, "revision_plan 供主编一次判断缺口，先编配已有稿、短讯和资料栏。已采用稿不退写手。")
     return result
 
 
@@ -585,7 +585,9 @@ def _revision_projection(root: Path, stamp: str, packed: dict, evidence: dict,
             change["page_extra_range"] = [minimum - original, ceiling - original]
             change["alternative_ids"] = [item["id"] for item in stories if item["id"] in ids
                                          and item["id"] != sid and item["kind"] != "快讯" and not item["heavy"]]
-            change["advice"] = "可由同版其他稿件补足，也可分摊增量。核实新增事实后逐篇修订，每次重算版位。"
+            change["brief_ids"] = list(page.get("shorts", []))
+            change["advice"] = ("主编按证据选择在同版快讯合订追加短讯、给相关稿增加有出处的正文资料栏、"
+                                "分摊增量或换稿。先看同版全部稿，不要求反复扩写指定稿。每次只复审变动稿，重新 pack。")
         revisions.append(change)
     return {"status": "数值投影，非成稿或签样", "revisions": revisions, "revision_count": len(revisions),
             "total_change_chars": cost, "projected_total_chars": projected["quality"]["body_chars"],

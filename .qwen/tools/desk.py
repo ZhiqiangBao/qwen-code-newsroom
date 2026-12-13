@@ -676,11 +676,10 @@ def _preflight_queue(root: Path, stamp: str) -> dict:
             review.append(sid)
     queue = {"status": "pending" if review or returned or missing else "ready",
              "review_ids": review, "returned_ids": returned, "missing_ids": missing,
-             "headline_edit": "仅改见报标题用稿件 hed，选题 title 不随之改动。无需重算 evidence_digest，改稿后重审该稿。"}
+             "headline_edit": "仅改见报标题用稿件 hed，选题 title 不随之改动。无需重算 evidence_digest，改稿只核改动及关联内容。"}
     if review or returned:
-        queue["action"] = ("可与其他稿件处理、分版并行。将 review_ids 分派给独立 copy-check，逐篇用 "
-                           "review_inputs(group='drafts',id=稿号) 核对并 put 稿件预审。"
-                           "returned_ids 按已存回执处理。全部通过后 compose。")
+        queue["action"] = ("将 review_ids 和 returned_ids 合并交 select 的 proofread 操作。一次传 ids 数组，"
+                           "核稿人据原件直接改错签收，无需另开会话。全部通过后 compose。")
     return queue
 
 
@@ -914,8 +913,6 @@ def cmd_copy(args) -> dict:
 def cmd_fit_layout(args) -> dict:
     import copywrite
     import page_work
-    import revision
-    import source_archive
 
     root, stamp = Path(args.root), _stamp(args.date)
     edition.require_closed(root, stamp)
@@ -928,21 +925,36 @@ def cmd_fit_layout(args) -> dict:
     changes = (plan.get("revision_plan") or {}).get("revisions") or []
     if not changes:
         return {"ok": False, "code": "no_projection", "action": plan["actions"]}
-    if any(change["max_chars"] >= change["current_chars"] for change in changes):
-        return {"ok": False, "code": "source_needed", "action": "投影需要补写，先核实可支持新增篇幅的事实。",
-                "revisions": changes}
-    change = changes[0]
-    sid = change["id"]
-    report = source_archive.evidence_report(root, stamp)
-    source = next(row for row in report["stories"] if row["id"] == sid)
-    if source["status"] == "missing":
-        return {**change, "ok": False, "code": "source_needed",
-                "action": "该稿存在已确认的原件缺口。先定向补证，再按同一投影修订。"}
-    if getattr(args, "inspect", False):
-        return {**change, "ok": True, "code": "planned"}
-    result = revision.revise(root, stamp, sid, change["evidence_digest"], stories[sid],
-                             min_chars=change["min_chars"], max_chars=change["max_chars"])
-    return {**change, **result, "code": "revised" if result.get("ok") else result.get("code", "revision_failed")}
+    return {"ok": True, "code": "planned", "revisions": changes,
+            "action": "仅供主编判断缺口。先调版、删冗余或配短讯，已采用稿不退写手。"}
+
+
+def _pack_summary(result: dict) -> dict:
+    """Keep the complete catalog on disk and put the next decision first in model context."""
+    quality = result["quality"]
+    plan = result.get("pagination", {})
+    summary = {key: result[key] for key in ("ok", "date", "n", "path", "preflight", "pagination") if key in result}
+    summary["quality"] = {key: value for key, value in quality.items() if key not in ("items", "actions")}
+    summary["quality"]["items"] = [row for row in quality["items"] if not row.get("ok")]
+    failed = {row["id"] for row in summary["quality"]["items"]}
+    summary["quality"]["actions"] = [row for row in quality.get("actions", []) if row["id"] in failed]
+    changes = plan.get("revision_plan", {}).get("revisions", [])
+    if changes and quality.get("volume_only"):
+        summary["quality"].update(pending_ids=[], action="单稿均已成稿，见 pagination.revision_plan。不要重写其他稿。")
+        summary["action"] = "主编查看分版缺口，一次调配同版短讯、资料栏或备稿。已采用稿不退写手。"
+    else:
+        for key in ("action", "continue", "next", "pending_ids", "ready_ids", "deferred_ids"):
+            if key in result:
+                summary[key] = result[key]
+    summary["items"] = [{k: item[k] for k in ("id", "line", "kind", "hed", "chars") if k in item}
+                        for item in result["items"]]
+    summary["recovery"] = result["recovery"]
+    if "page_work" in result:
+        work = result["page_work"]
+        summary["page_work"] = ({k: work[k] for k in ("path", "issue_shortfall") if k in work}
+                                if changes else work)
+    summary["total_chars"] = quality["body_chars"]
+    return summary
 
 
 def cmd_pack(args) -> dict:
@@ -960,7 +972,7 @@ def cmd_pack(args) -> dict:
         result["pagination"] = page_work.plan(root, stamp, result)
     if result["recovery"].get("open_slots") or not result.get("pagination", {}).get("ok"):
         result["page_work"] = page_work.save(root, stamp, result, result["recovery"])
-    return result
+    return _pack_summary(result)
 
 
 def cmd_compose(args) -> dict:
@@ -982,7 +994,9 @@ def cmd_compose(args) -> dict:
                  "natural_height_px": page["natural_height_px"], "remaining_lines": page["remaining_lines"],
                  "figures": page["figures"]} for page in prelayout["pages"] if page["paper_errors"]]
     if feedback:
-        result.update(ok=False, error="初排发现纸高不合格，须调整版面后重新 compose",
+        result.update(ok=False, error="请主编用 select 传 {operation:'trial_layout'} 一次查看逐版实测可行参数，"
+                      "选择要采用的版号后用 select 传 {operation:'apply_layout',pages:['a1',...]} 落所选版式并复排。"
+                      "无需改稿、查源码或重写整份版式。详见 rules/visual.md 开头。",
                       errors=[f"{page['id']}: {error}" for page in feedback for error in page["errors"]],
                       page_feedback=feedback)
     return result
@@ -993,12 +1007,32 @@ def cmd_select(args) -> dict:
     root, stamp = Path(args.root), _stamp(args.date)
     raw = _load_body(args)
     request = json.loads(raw)
+    if isinstance(request, dict) and request.get("operation") in {"trial_layout", "apply_layout"}:
+        import type_trials
+        return type_trials.run(root, stamp, request)
+    if isinstance(request, dict) and request.get("operation") == "check_print":
+        import desk_checks
+        return desk_checks.check_print(root, stamp)
+    if isinstance(request, dict) and request.get("operation") == "proofread":
+        import desk_checks
+        return desk_checks.proofread(root, stamp, request)
     if isinstance(request, dict) and request.get("operation") == "fit_layout":
         return cmd_fit_layout(args)
     if isinstance(request, dict) and request.get("operation") == "revise_story":
         import revision
-        return revision.revise(root, stamp, request.get("id"), request.get("evidence_digest"), request.get("story"),
-                               min_chars=request.get("min_chars", 0), max_chars=request.get("max_chars", 2800))
+        sid = request.get("id")
+        scope = request.get("paragraphs")
+        note = request.get("note")
+        reason = request.get("reason")
+        if (reason not in ("质量", "方向", "材料", "篇幅") or not isinstance(note, str) or not note.strip()
+                or not request.get("draft_sha256") or (scope is None) != (request.get("whole") is True)):
+            raise ValueError("初审退单须有原稿摘要、原则性原因、具体意见，指定 paragraphs 段号或整篇不合格时明确 whole=true")
+        story = request.get("story")
+        if story is None:
+            story = edition.load_evidence(root, stamp).get(sid)
+        return revision.revise(root, stamp, sid, request.get("evidence_digest"), story,
+                               min_chars=request.get("min_chars", 0), max_chars=request.get("max_chars", 2800),
+                               paragraphs=scope, note=reason + "：" + note, draft_sha256=request["draft_sha256"])
     if isinstance(request, dict) and request.get("operation") == "withdraw":
         import hashlib
         sid, digest = request.get("id"), request.get("evidence_digest")
@@ -1032,11 +1066,8 @@ def cmd_select(args) -> dict:
                 or not isinstance(alternatives, str) or len(alternatives.strip()) < 12):
             raise ValueError("撤稿须提供当前 ID、证据摘要、原因及已尝试的原件或替代核实过程")
         def check(document, story):
-            import revision
-            failure = revision.failed_revision(root, stamp, sid, digest, cause=cause,
-                                               receipt_sha256=request.get("receipt_sha256", ""))
-            if not failure:
-                raise ValueError("须先修回本稿并取得同一证据与原稿版本的实际质量失败反馈")
+            # The current source report or signed rejection is sufficient for
+            # withdrawal. A failed writer call is never a prerequisite.
             if cause == "missing_source":
                 import source_archive
                 report = source_archive.evidence_report(root, stamp, document=document)
@@ -1762,7 +1793,7 @@ def main() -> None:
     copy.add_argument("--source", default=None, help="相对仓库根的素材路径")
     copy.add_argument("--chars", type=int, default=None)
     copy.add_argument("--ids", default="", help="只重写这些槽 id，逗号分隔")
-    copy.add_argument("--force", action="store_true", help="已有成稿也重写")
+    copy.add_argument("--force", action="store_true", help="仅用于未采用的单稿，已采用稿件由编辑处理")
     copy.set_defaults(func=cmd_copy)
 
     ing = sub.add_parser("ingest", help="取材落盘：自动编号 深挖-01／普通-01／快讯／补-1")
@@ -1789,7 +1820,7 @@ def main() -> None:
     pack.add_argument("--date", default=None)
     pack.set_defaults(func=cmd_pack)
 
-    fit = sub.add_parser("fit-layout", help="按核算过的整刊分版区间，仅交写手修订一篇，完成后重新分版")
+    fit = sub.add_parser("fit-layout", help="只报告分版缺口与建议，不调用写手")
     fit.add_argument("--date", required=True)
     fit.add_argument("--inspect", action="store_true", help="仅查看本次修订的篇幅、稿号和证据摘要")
     fit.set_defaults(func=cmd_fit_layout)
@@ -1879,6 +1910,10 @@ def main() -> None:
         out = recovered if recovered and not recovered.get("ok") else args.func(args)
     except (OSError, ValueError) as exc:
         out = {"ok": False, "error": str(exc)}
+    if args.cmd in {"pack", "feed", "review-inputs", "source-status", "compose", "review", "put", "select"}:
+        out = {"project_root": Path(args.root).resolve().as_posix(), **out}
+        if args.cmd == "review" and not out.get("ok") and (Path(args.root) / f"{_stamp(args.date)}.html").is_file():
+            out = {"layout_tools": "主编调版可用 select 的 {operation:'trial_layout'} 一次实测全刊题区、压行、字距、行距及图宽方案；主编自选版号后 select {operation:'apply_layout',pages:[...]} 只应用选中版并复验。优先解决版面问题，勿因纸高退稿。详见 rules/visual.md 开头。", **out}
     dump(out)
     if not out.get("ok", False):
         sys.exit(1)

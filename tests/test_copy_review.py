@@ -137,7 +137,11 @@ class CopyPreflight(unittest.TestCase):
         self.save_all()
         with patch('source_archive.available_originals', side_effect=AssertionError('已审批量无需重读')):
             self.assertTrue(all('evidence_refs' not in row for row in copy_review.inputs(self.root, STAMP)['drafts'].values()))
-        self.assertEqual(copy_review.inputs(self.root, STAMP, 'one')['drafts']['one']['evidence_refs'][0]['body_path'], ref['body_path'])
+        other = self.stories['two']['sources'][0]['url']
+        source_archive.save_response(self.root, STAMP, other, body, 'text/plain; charset=utf-8', other)
+        with patch('source_archive._valid_snapshot', wraps=source_archive._valid_snapshot) as validate:
+            self.assertEqual(copy_review.inputs(self.root, STAMP, 'one')['drafts']['one']['evidence_refs'][0]['body_path'], ref['body_path'])
+        self.assertEqual([call.args[1]['url'] for call in validate.call_args_list], [url])
 
     def test_one_story_receipt_is_bound_to_draft_and_evidence(self):
         record = self.receipt('one')
@@ -248,6 +252,89 @@ class CopyPreflight(unittest.TestCase):
         self.assertIn(record['basis'], kwargs['editorial_feedback'])
         self.assertEqual(kwargs['preferred_route'], 'original-route')
         self.assertEqual(kwargs['exclude_routes'], {'other-route'})
+
+    def test_accepted_copy_stays_with_editors_but_old_signature_expires(self):
+        self.save_all()
+        draft = self.root / 'desk' / '稿件' / STAMP / 'one.md'
+        draft.write_bytes(draft.read_bytes().replace('第二段'.encode(), '修改段'.encode()))
+        row = copy_review.inputs(self.root, STAMP, 'one')['drafts']['one']
+        self.assertEqual(row['status'], 'pending')
+        self.assertIn('第二段', copy_review.adopted(self.root, STAMP, 'one')['text'])
+        with patch('copywrite._draft_story') as writer, patch('api.complete') as chat:
+            with self.assertRaisesRegex(ValueError, '已采用'):
+                revision.revise(self.root, STAMP, 'one', row['evidence_digest'], self.stories['one'],
+                                paragraphs=[2], note='材料：补齐依据', draft_sha256=row['draft_sha256'])
+            self.assertTrue(copywrite._write_copy(self.root, STAMP, 'one', '', '', '', '')['unchanged'])
+            writer.assert_not_called()
+            chat.assert_not_called()
+
+    def test_passages_with_original_and_evidence(self):
+        import desk
+        from types import SimpleNamespace
+        original = (self.root / 'desk' / '稿件' / STAMP / 'one.md').read_bytes()
+        row = self.receipt('one')
+        req = dict(operation='revise_story', reason='材料', note='补第二段论据', paragraphs=[2],
+                   id='one', draft_sha256=row['draft_sha256'], evidence_digest=row['evidence_digest'])
+        args = SimpleNamespace(root=self.root, date=STAMP, body=json.dumps(req))
+        report = {'stories': [{'id': sid, 'status': 'ready', 'facts': []} for sid in self.stories]}
+        response = {'ok': True, 'text': '{"2":"第二段已补论据。"}', 'route_key': 'same'}
+        with patch('source_archive.evidence_report', return_value=report), \
+             patch('revision._check_fact_changes'), patch('copywrite.edition_quality_readonly', return_value={'ok': True}), \
+             patch('page_work.plan', return_value={'ok': True}), patch('lineup_recovery._draft_check', return_value={'body_chars': 600}), \
+             patch('api.route_for_tag', return_value='same'), patch('api.eligible_routes', return_value=['same','other']), \
+             patch('api.complete', return_value=response) as writer, patch('copywrite._draft_story') as whole:
+            self.assertTrue(desk.cmd_select(args)['ok'])
+            whole.assert_not_called()
+        packet = json.loads(writer.call_args.args[0][1]['content'])
+        self.assertEqual(packet['原稿'], original.decode())
+        self.assertIn('补第二段论据', packet['任务'])
+        self.assertTrue(packet['依据']['facts'])
+        self.assertEqual(writer.call_args.kwargs['exclude_routes'], {'other'})
+        updated = (self.root / 'desk' / '稿件' / STAMP / 'one.md').read_bytes()
+        self.assertEqual(updated, original.replace('第二段是具体事实说明。'.encode(), '第二段已补论据。'.encode()))
+
+    def test_reject_extra_passages_and_implicit_whole_rewrite(self):
+        import desk
+        from types import SimpleNamespace
+        original = (self.root / 'desk' / '稿件' / STAMP / 'one.md').read_text(encoding='utf8')
+        with patch('api.complete', return_value={'ok': True, 'text': '{"1":"多改","2":"补"}', 'route_key': 'same'}):
+            answer = revision._passage_revision(original, self.stories['one'], [2], '补', 'same', set(), 'ordinary', 0, 900)
+            self.assertEqual(answer['code'], 'bad_passages')
+        req = dict(operation='revise_story', reason='质量', note='不合格', id='one', draft_sha256='old')
+        with self.assertRaisesRegex(ValueError,'初审退单'):
+            desk.cmd_select(SimpleNamespace(root=self.root, date=STAMP, body=json.dumps(req)))
+
+    def test_precise_editor_patch(self):
+        from desk_checks import patched
+        raw = '\ufeff---\r\nhed: 同名\r\n---\r\n同名\r\n重复重复\r\n'.encode()
+        edit = dict(field='body', before='同名', after='正名')
+        self.assertEqual(patched(raw, [edit]), raw.replace('\n同名'.encode(), '\n正名'.encode()))
+        for changes in [[edit, edit], [dict(edit, before='重复')], [dict(edit, field='via')]]:
+            with self.assertRaises(ValueError):
+                patched(raw, changes)
+
+    def test_type_trials_are_cached_and_selective(self):
+        import type_trials
+        html = self.root / (STAMP + '.html')
+        html.write_bytes(b'proof')
+        css = self.root / 'desk' / '版式' / (STAMP + '.fit.css')
+        css.parent.mkdir(exist_ok=True, parents=True)
+        css.write_bytes(b'/* manual */')
+        pages = [dict(id=k, fit_css=k+'{line-height:1.5}', paper_errors=[], before_fit_px=1450,
+                      natural_height_px=1400) for k in ['a1', 'b1']]
+        with patch('edition.require_current_layout'), patch('copywrite.compose', return_value={'ok': True}) as compose, \
+             patch('prelayout_measure.measure', return_value={'ok': True, 'pages': pages}) as measure, \
+             patch('desk.cmd_compose', return_value={'ok': True}):
+            for _ in range(2):
+                type_trials.run(self.root, STAMP, {'operation': 'trial_layout'})
+            compose.assert_called_once()
+            measure.assert_called_once()
+            choice = dict(operation='apply_layout', pages=['b1'])
+            self.assertTrue(type_trials.run(self.root, STAMP, choice)['ok'])
+            self.assertIn(b'manual', css.read_bytes())
+            self.assertNotIn(b'a1{', css.read_bytes())
+            self.assertIn(b'b1{', css.read_bytes())
+            self.assertFalse(type_trials.run(self.root, STAMP, choice)['ok'])
 
     def test_stale_hard_issue_cannot_trigger_return(self):
         record = self.receipt('one')

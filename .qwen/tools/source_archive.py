@@ -159,16 +159,15 @@ def refresh_news_bodies(root: Path, stamp: str) -> int:
         return changed
 
 
-def available_originals(root: Path, stamp: str) -> dict:
+def available_originals(root: Path, stamp: str, *, keys: set[str] | None = None) -> dict:
     """Return intact archived originals keyed by canonical URL, without network access."""
     result = {}
     for row in read(Path(root), stamp)["materials"]:
         try:
-            if _valid_snapshot(Path(root), row):
-                key = catalog.canonical_url(row.get("url") or "")
-                if key:
-                    result[key] = {"body_path": row["snapshot"]["body_path"],
-                                   "raw_path": row["snapshot"]["raw_path"], "row": row}
+            key = catalog.canonical_url(row.get("url") or "")
+            if key and (keys is None or key in keys) and _valid_snapshot(Path(root), row):
+                result[key] = {"body_path": row["snapshot"]["body_path"],
+                               "raw_path": row["snapshot"]["raw_path"], "row": row}
         except (OSError, ValueError, KeyError):
             continue
     return result

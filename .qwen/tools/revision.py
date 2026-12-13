@@ -225,8 +225,51 @@ def preflight_return(root: Path, stamp: str, sid: str, digest: str) -> dict | No
     return None
 
 
+def _passage_revision(text: str, story: dict, numbers: list[int], note: str, primary: str,
+                      exclude: set, role: str, minimum: int, maximum: int) -> dict:
+    """The writer sees the old article but can only return the requested paragraphs."""
+    import api
+    marker = list(re.finditer(r"(?m)^---\r?$", text))
+    if len(marker) < 2:
+        raise ValueError("原稿头部不完整")
+    head, body = text[:marker[1].end()], text[marker[1].end():]
+    pieces = re.split(r"(\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*)", body)
+    slots = [i for i in range(0, len(pieces), 2) if pieces[i].strip()]
+    if (not numbers or any(type(n) is not int or not 1 <= n <= len(slots) for n in numbers)
+            or len(numbers) != len(set(numbers)) or len(numbers) == len(slots)):
+        raise ValueError("局部退修须指定原稿中要改的段号，不能用它替换整篇")
+    packet = {"原稿": text, "段号": {n: pieces[slots[n-1]].strip() for n in numbers},
+              "任务": note, "依据": copywrite._reportable_evidence(story)[0],
+              "整篇允许范围": [minimum, maximum]}
+    prompt = ("你是原写手。原稿和已核材料随单提供。只按意见改指定段落，不重写其他部分。"
+              "不得编造或重复，保留有依据的内容。只输出JSON对象，键是所给段号，值是修回的完整正文段，不带标题或说明。")
+    response = api.complete([{"role": "system", "content": prompt},
+                             {"role": "user", "content": json.dumps(packet, ensure_ascii=False)}],
+                            role=role, exclude_routes=exclude)
+    if not response.get("ok") or response.get("route_key") != primary or response.get("finish_reason") == "length":
+        return {"ok": False, "code": "writer_service_failure", "error": "原稿保留，局部退修未完成"}
+    try:
+        fresh = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", response["text"].strip()))
+        if not isinstance(fresh, dict) or set(fresh) != {str(n) for n in numbers}:
+            raise ValueError
+        for n in numbers:
+            item = fresh[str(n)]
+            if not isinstance(item, str) or not item.strip() or "\n" in item.strip() or "\r" in item.strip():
+                raise ValueError
+            i = slots[n-1]
+            pieces[i] = pieces[i].replace(pieces[i].strip(), item.strip(), 1)
+    except (ValueError, TypeError, KeyError):
+        return {"ok": False, "code": "bad_passages", "error": "只接收指定段落，保留原稿，不自动重写"}
+    updated = "".join(pieces)
+    if updated == body:
+        return {"ok": False, "code": "unchanged", "error": "写手未改动指定段，保留原稿"}
+    head = re.sub(r"(?m)^evidence_digest: [0-9a-f]+(?=\r?$)", "evidence_digest: " + edition.story_digest(story), head)
+    head = re.sub(r"(?m)^chars: \d+(?=\r?$)", "chars: " + str(copywrite.count_chars(copywrite.clean_copy_body(updated))), head)
+    return {"ok": True, "draft": head + updated}
+
+
 def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, *,
-           min_chars: int = 0, max_chars: int = 2800) -> dict:
+           min_chars: int = 0, max_chars: int = 2800, paragraphs=None, note="", draft_sha256="") -> dict:
     """Revise one selected story, generating the draft internally and committing together.
 
     The expected digest is edition.story_digest of the current selected record.
@@ -242,8 +285,12 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
     end = edition.issue_date(stamp)
     if edition._check_story(story, end - timedelta(days=7), end) != sid:
         raise ValueError("修订 ID 与现有稿件不一致")
+    if paragraphs is not None and (not isinstance(paragraphs, list) or not paragraphs or not draft_sha256 or not note.strip()):
+        raise ValueError("局部退修请附原稿摘要、段号和具体意见")
     request = edition.story_digest({"expected_digest": expected_digest, "story": story,
                                     "min_chars": min_chars, "max_chars": max_chars})
+    if note or paragraphs is not None:
+        request = edition.story_digest({"request": request, "note": note, "paragraphs": paragraphs, "draft": draft_sha256})
     with copywrite._copy_lock(root, stamp) as acquired:
         if not acquired:
             return copywrite._copy_busy(stamp)
@@ -270,6 +317,10 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                     and draft_path.is_file() and _hash(draft_path.read_bytes()) == entry.get("draft_sha256")):
                 return {"ok": True, "id": sid, "unchanged": True, "digest": entry["new_digest"],
                         "layout_stale": True}
+            if copy_review.adopted(root, stamp, sid) or (root / "desk" / "版面" / stamp / "layout.json").is_file():
+                raise ValueError("稿件已采用或进入排版，编辑就地处理，重大问题由主编删改或换稿")
+            if draft_sha256 and (not draft_path.is_file() or _hash(draft_path.read_bytes()) != draft_sha256):
+                raise ValueError("原稿已变化，只核对实际改动，勿套用旧退单")
             if edition.story_digest(old) != expected_digest:
                 raise ValueError("当前证据摘要已变化，请重新读取后提交")
             if any(story.get(key) != old.get(key) for key in ("id", "line", "kind", "title", "event_date")):
@@ -281,7 +332,7 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                 quality_report = copywrite.edition_quality_readonly(root, stamp, stories)
                 packed = {"quality": quality_report, "items": copywrite._packed_items(root, stamp, stories)}
                 pagination = page_work.plan(root, stamp, packed, stories=stories) if quality_report.get("ok") else {"ok": False}
-                if quality_report.get("ok") and pagination.get("ok") and old_row["status"] not in {"missing", "needs_review"} and not preflight_feedback:
+                if quality_report.get("ok") and pagination.get("ok") and old_row["status"] not in {"missing", "needs_review"} and not preflight_feedback and not (note and draft_sha256):
                     raise ValueError("当前无开放版位、正文分版缺口或该稿待核来源，请走正常编辑流程")
             revised_document = {**document, "stories": [story if row["id"] == sid else row for row in document["stories"]]}
             revised_report = source_archive.evidence_report(root, stamp, document=revised_document)
@@ -321,6 +372,7 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                 copy_review.validate(candidate_receipt, stamp, preflight)
                 first_preflight = candidate_receipt
             log["requests"][request] = {"attempts": attempts + 1, "status": "in_flight",
+                                        "paragraphs": paragraphs, "note": note,
                                         "first_preflight": first_preflight,
                                         "first_preflight_digest": edition.story_digest(first_preflight) if first_preflight else "",
                                         "first_reader_sha256": preflight.get("reader_sha256") if first_preflight else "",
@@ -339,6 +391,8 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                   for row in old_row.get("facts", []) if row.get("status") in {"missing", "needs_review"}]
         if preflight_feedback:
             issues.append("稿件预审退回：" + preflight_feedback.strip())
+        if note:
+            issues.append("主编退修意见：" + note.strip())
         if receipt_hash:
             try:
                 receipt = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
@@ -361,15 +415,21 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
         if not primary:
             return {"ok": False, "id": sid, "code": "writer_service_failure", "error": "无法确认原写手线路，退修暂停"}
         return_path = ledger_path.with_name(f"{sid}.{request}.return.json")
-        result = copywrite._draft_story(root, story, chars=target, minimum_chars=min_chars,
-                                        recovery=True, allow_short_analysis=allow_short,
-                                        exclude_routes=exclude, preferred_route=primary,
-                                        editorial_feedback="\n".join(issues), return_path=return_path,
-                                        maximum_chars=max_chars, prior_body=prior_body,
-                                        prior_facts={f["text"] for f in old["facts"]})
+        if paragraphs is not None:
+            result = _passage_revision(old_draft.decode("utf-8-sig"), story, paragraphs, "\n".join(issues),
+                                       primary, exclude, role, min_chars, max_chars)
+        else:
+            result = copywrite._draft_story(root, story, chars=target, minimum_chars=min_chars,
+                                            recovery=True, allow_short_analysis=allow_short,
+                                            exclude_routes=exclude, preferred_route=primary,
+                                            editorial_feedback="\n".join(issues), return_path=return_path,
+                                            maximum_chars=max_chars, prior_body=prior_body,
+                                            prior_facts={f["text"] for f in old["facts"]})
         def record_failure(feedback: str) -> None:
             # Only persist feedback while the original assignment and draft are unchanged.
             with edition.assignment_lock(root, stamp):
+                if copy_review.adopted(root, stamp, sid):
+                    return
                 if (evidence_path.read_bytes() != old_evidence or not draft_path.is_file()
                         or draft_path.read_bytes() != old_draft):
                     return
@@ -415,6 +475,8 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
                     "attempts": attempts + 1}
         new_draft = (b"\xef\xbb\xbf" if old_draft.startswith(b"\xef\xbb\xbf") else b"") + draft_text.lstrip("\ufeff").encode("utf-8")
         with edition.assignment_lock(root, stamp):
+            if copy_review.adopted(root, stamp, sid):
+                return {"ok": False, "id": sid, "code": "obsolete", "error": "该稿已采用，保留现稿"}
             if (evidence_path.read_bytes() != old_evidence or not draft_path.is_file()
                     or draft_path.read_bytes() != old_draft):
                 return {"ok": False, "id": sid, "code": "obsolete", "error": "写稿期间阵容或原稿已变化，请重新核对"}
@@ -438,4 +500,4 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
         return {"ok": True, "id": sid, "digest": edition.story_digest(story),
                 "body_chars": quality["body_chars"], "layout_stale": True,
                 "reused_revision": (result.get("writer_receipt") or {}).get("method") == "rechecked_revision_range",
-                "action": "重新预算、分版并重新核稿、核图和终审。"}
+                "action": "仅核改动和关联内容，更新受影响的版位，未改稿件复用签收。"}

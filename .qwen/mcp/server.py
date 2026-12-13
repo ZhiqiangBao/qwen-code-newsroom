@@ -318,7 +318,7 @@ def copy_lineup(date: str, ids: str = "", force: bool = False, from_materials: b
 
 
 @mcp.tool(
-    description="Measure current selected drafts. quality.ok, errors, body_chars and pending_ids determine whether makeup can begin. items list story IDs, titles and body lengths.",
+    description="Measure selected drafts and plan pagination. Dispatch preflight.review_ids to independent copy-check while work on other drafts and layout continues. quality.ok covers text metrics only. Resolve preflight.returned_ids before compose.",
     annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
     structured_output=False,
 )

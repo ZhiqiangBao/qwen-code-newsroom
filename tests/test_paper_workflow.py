@@ -51,6 +51,19 @@ class PaperWorkflow(unittest.TestCase):
         self.row.update(px=[912, 1400], sha256=hashlib.sha256(self.png.read_bytes()).hexdigest())
         self.result.pop('paper_height_px'); self.result['quality_version'] = 2
         self.receipt(); publish._require_layout(self.folder, 'fp', ['a1'], legacy=True)
+    def test_preflight_queue_keeps_other_work_moving(self):
+        rows = {'unchanged': {'status': 'ready'}, 'absent': {'status': 'pending'},
+                'new': {'status': 'pending', 'draft_sha256': 'new'},
+                'fix': {'status': 'pending', 'draft_sha256': 'fix', 'review_status': '硬伤'},
+                'edited': {'status': 'pending', 'draft_sha256': 'edit', 'review_status': '待复核'}}
+        with patch('copy_review.inputs', return_value={'drafts': rows}):
+            pending = desk._preflight_queue(self.root, '2026-11-30')
+        self.assertEqual(pending['review_ids'], ['new', 'edited'])
+        self.assertEqual(pending['returned_ids'], ['fix'])
+        self.assertEqual(pending['missing_ids'], ['absent'])
+        with patch('copy_review.inputs', side_effect=ValueError('stale')):
+            self.assertEqual(desk._preflight_queue(self.root, '2026-11-30')['status'], 'unknown')
+
     def test_compose_returns_page_feedback_without_destroying_html(self):
         html = self.root / '2026-11-30.html'; html.write_text('原样内容', encoding='utf-8')
         page = {'id': 'a1', 'paper_errors': ['[长卷] 太长'], 'natural_height_px': 1600,

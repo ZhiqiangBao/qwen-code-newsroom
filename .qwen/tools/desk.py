@@ -657,6 +657,32 @@ def _page_ids(page: dict) -> list[str]:
     return [sid for sid in [page.get("lead"), *page.get("articles", []), *page.get("shorts", [])] if sid]
 
 
+def _preflight_queue(root: Path, stamp: str) -> dict:
+    """Expose outstanding independent checks without holding up other work."""
+    import copy_review
+    try:
+        rows = copy_review.inputs(root, stamp, include_originals=False)["drafts"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"status": "unknown", "action": f"预审清单读取失败，请用 review_inputs(group='drafts') 复查：{exc}"}
+    review, returned, missing = [], [], []
+    for sid, row in rows.items():
+        if row["status"] == "ready":
+            continue
+        if not row.get("draft_sha256"):
+            missing.append(sid)
+        elif row.get("review_status") in {"硬伤", "待核"}:
+            returned.append(sid)
+        else:
+            review.append(sid)
+    queue = {"status": "pending" if review or returned or missing else "ready",
+             "review_ids": review, "returned_ids": returned, "missing_ids": missing}
+    if review or returned:
+        queue["action"] = ("可与其他稿件处理、分版并行。将 review_ids 分派给独立 copy-check，逐篇用 "
+                           "review_inputs(group='drafts',id=稿号) 核对并 put 稿件预审。"
+                           "returned_ids 按已存回执处理。全部通过后 compose。")
+    return queue
+
+
 def _save_layout(root: Path, stamp: str, raw: str) -> dict:
     import copywrite
     import publish
@@ -739,7 +765,7 @@ def _save_layout(root: Path, stamp: str, raw: str) -> dict:
         publish._atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
     (path.parent / f"{stamp}.预排.json").unlink(missing_ok=True)
     return {"ok": True, "path": path.relative_to(root).as_posix(), "n_pages": len(pages),
-            "n_slots": len(placements), "ids": list(placements)}
+            "n_slots": len(placements), "ids": list(placements), "preflight": _preflight_queue(root, stamp)}
 
 
 def _record_review_feedback(root: Path, stamp: str, kind: str, error: str) -> None:
@@ -862,6 +888,8 @@ def cmd_copy(args) -> dict:
             quality["scope"] = "本次稿件和全刊汇总，逐篇详情见 pack"
             result["plan"].pop("items", None)
             result["plan"].pop("actions", None)
+        if result.get("items"):
+            result["preflight"] = _preflight_queue(root, stamp)
         return result
     missing = [n for n in ("id", "title", "line", "source") if not getattr(args, n, None)]
     if missing:
@@ -923,6 +951,7 @@ def cmd_pack(args) -> dict:
 
     root, stamp = Path(args.root), _stamp(args.date)
     result = copywrite.pack(root, stamp)
+    result["preflight"] = _preflight_queue(root, stamp)
     result["recovery"] = lineup_recovery.status(root, stamp)
     if not result["quality"]["ok"] or result["recovery"].get("open_slots"):
         copywrite.resume_lineup(root, stamp, result, result)
@@ -941,6 +970,7 @@ def cmd_compose(args) -> dict:
     edition.require_current_layout(root, stamp)
     result = copywrite.compose(root, stamp)
     if not result.get("ok"):
+        result["preflight"] = _preflight_queue(root, stamp)
         return result
     prelayout = prelayout_measure.measure(root / result["html"])
     result["prelayout"] = prelayout

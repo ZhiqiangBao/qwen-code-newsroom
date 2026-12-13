@@ -31,6 +31,44 @@ def story(sid, kind):
     return result
 
 
+class ReturnedFacts(unittest.TestCase):
+    def test_timestamp_requires_a_real_tag_in_the_verified_original(self):
+        import hashlib
+        tag = '<meta property="article:published_time" content="2026-12-10" />'
+        ref = {'locator': '页面元数据article:published_time', 'excerpt': tag}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / 'article.source'
+            for html, expected in [(tag, True), ('<!--' + tag + '-->', False),
+                                   ('<script>' + tag + '</script>', False), (tag.replace('10', '09'), False)]:
+                path.write_bytes(html.encode())
+                snap = {'raw_path': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                self.assertEqual(source_archive._publication_tag_matches(root, snap, ref), expected)
+            path.write_bytes(tag.encode())
+            self.assertFalse(source_archive._publication_tag_matches(root, snap, ref))
+
+    def test_returned_copy_can_correct_a_verified_excerpt_without_switching_sources(self):
+        import copy
+        old = story('one', '分析')
+        old['facts'].append(dict(copy.deepcopy(old['facts'][0]), text='测试事实丙'))
+        revised = copy.deepcopy(old)
+        revised['facts'][2]['text'] = '更正日期后的事实丙'
+        report = {'facts': [{'number': n, 'status': 'ready',
+                             'sources': [{'url': old['sources'][i]['url'], 'status': 'available'}]}
+                            for n, i in enumerate([0, 1, 0], 1)]}
+        with self.assertRaisesRegex(ValueError, '不得删除或改写'):
+            revision._check_fact_changes(old, revised, report, report)
+        revision._check_fact_changes(old, revised, report, report, returned=True)
+        changed = copy.deepcopy(report)
+        changed['facts'][2]['sources'][0]['status'] = 'missing'
+        with self.assertRaisesRegex(ValueError, '归档原件'):
+            revision._check_fact_changes(old, revised, report, changed, returned=True)
+        revised['facts'][2]['refs'][0]['source'] = 's2'
+        changed['facts'][2]['sources'][0] = dict(report['facts'][1]['sources'][0])
+        with self.assertRaisesRegex(ValueError, '原来源'):
+            revision._check_fact_changes(old, revised, report, changed, returned=True)
+
+
 class CopyPreflight(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

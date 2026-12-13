@@ -82,8 +82,9 @@ def recover(root: Path, stamp: str) -> dict:
             return _recover_locked(root, stamp)
 
 
-def _check_fact_changes(old: dict, new: dict, old_report: dict, new_report: dict) -> None:
-    """Preserve unrelated facts; replace or remove only reported unsupported facts."""
+def _check_fact_changes(old: dict, new: dict, old_report: dict, new_report: dict,
+                        *, returned: bool = False) -> None:
+    """A verified return can correct a fact against the same archived sources."""
     old_facts, new_facts = old["facts"], new["facts"]
     old_sources = {item["id"]: item["url"] for item in old["sources"]}
     new_sources = {item["id"]: item["url"] for item in new["sources"]}
@@ -116,6 +117,18 @@ def _check_fact_changes(old: dict, new: dict, old_report: dict, new_report: dict
                 remaining.remove(match)
             continue
         flagged = old_rows[number]["status"] in {"missing", "needs_review"}
+        if returned and not flagged and match is None:
+            # Archive coverage confirms an excerpt exists, not that the fact was
+            # interpreted correctly. Keep the slot and every original source.
+            replacement = next((pair for pair in remaining if pair[0] == number), None)
+            before = reported_refs(number, old_view, old_rows, old_sources)
+            after = reported_refs(number, new_view, new_rows, new_sources)
+            if (replacement and before and new_rows.get(number, {}).get("status") == "ready"
+                    and {key[0] for key in before} <= {key[0] for key in after}
+                    and all(status == "available" for status in after.values())):
+                remaining.remove(replacement)
+                continue
+            raise ValueError(f"退修更正事实 {number} 须保留同一位置、原来源并匹配归档原件")
         if match is None:
             if not flagged:
                 raise ValueError(f"原事实 {number} 未被来源报告退回，不得删除或改写")
@@ -273,7 +286,7 @@ def revise(root: Path, stamp: str, sid: str, expected_digest: str, story: dict, 
             revised_document = {**document, "stories": [story if row["id"] == sid else row for row in document["stories"]]}
             revised_report = source_archive.evidence_report(root, stamp, document=revised_document)
             new_row = next(item for item in revised_report["stories"] if item["id"] == sid)
-            _check_fact_changes(old, story, old_row, new_row)
+            _check_fact_changes(old, story, old_row, new_row, returned=bool(preflight_feedback))
             prior_records = {item["id"]: {"story": item} for item in document["stories"] if item["id"] != sid}
             prior_records.update(state["withdrawn"])
             prior_records.update(state["declined_reserves"])

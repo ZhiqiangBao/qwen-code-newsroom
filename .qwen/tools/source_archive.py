@@ -192,6 +192,35 @@ def require_collected_sources(root: Path, stamp: str, stories) -> None:
                          json.dumps(missing, ensure_ascii=False))
 
 
+def _publication_tag_matches(root: Path, snapshot: dict, ref: dict) -> bool:
+    """Match an explicit article timestamp tag only in the verified HTML original."""
+    from html.parser import HTMLParser
+    if "article:published_time" not in ref.get("locator", ""):
+        return False
+    excerpt = ref.get("excerpt", "").strip()
+    if not excerpt.lower().startswith("<meta "):
+        return False
+
+    class PublicationTime(HTMLParser):
+        matched = False
+
+        def handle_starttag(self, tag, attrs):
+            if (tag == "meta" and dict(attrs).get("property") == "article:published_time"
+                    and dict(attrs).get("content") and self.get_starttag_text() == excerpt):
+                self.matched = True
+
+    try:
+        raw = (root / snapshot["raw_path"]).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != snapshot["sha256"]:
+            return False
+        parser = PublicationTime()
+        parser.feed(raw.decode("utf-8", errors="replace"))
+        parser.close()
+        return parser.matched
+    except (OSError, KeyError, ValueError, AssertionError):
+        return False
+
+
 def evidence_report(root: Path, stamp: str, *, document: dict | None = None) -> dict:
     """Read-only source coverage; cache integrity is not editorial sign-off."""
     import re
@@ -255,7 +284,9 @@ def evidence_report(root: Path, stamp: str, *, document: dict | None = None) -> 
                         except (OSError, UnicodeError):
                             bodies[key] = ""
                     excerpt = normalized(ref.get("excerpt"))
-                    match = bool(excerpt and excerpt in bodies[key])
+                    match = (_publication_tag_matches(root, snap, ref)
+                             if "article:published_time" in ref.get("locator", "") and excerpt.startswith("<meta")
+                             else bool(excerpt and excerpt in bodies[key]))
                     refs.append({"url": url, "sha256": snap["sha256"], "status": "available" if match else "needs_review"})
                 else:
                     refs.append({"url": url, "sha256": None,
